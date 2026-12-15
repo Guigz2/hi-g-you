@@ -25,6 +25,35 @@ body {
   font-family: Arial, Helvetica, sans-serif;
 }
 
+/* Budget App : palette bleu nuit / cyan, utilisée sous /budget */
+@theme {
+  --color-budget-bg: #0f1326;
+  --color-budget-side: #141833;
+  --color-budget-surface: #1a1f3a;
+  --color-budget-raised: #161a33;
+  --color-budget-field: #12162b;
+  --color-budget-chip: #232948;
+  --color-budget-hover: #262c4f;
+  --color-budget-line: #262c4f;
+  --color-budget-line-strong: #343b66;
+  --color-budget-field-line: #2f365e;
+  --color-budget-text: #e8ecf8;
+  --color-budget-strong: #f3f5fc;
+  --color-budget-soft: #c3c9e2;
+  --color-budget-muted: #a3abcc;
+  --color-budget-faint: #8f98bd;
+  --color-budget-accent: #00d4ff;
+  --color-budget-on-accent: #0b1020;
+  --color-budget-income: #53c556;
+  --color-budget-danger: #ff8a8a;
+}
+
+@theme inline {
+  --font-budget: var(--font-inter), system-ui, sans-serif;
+  --font-budget-display: var(--font-space-grotesk), system-ui, sans-serif;
+  --font-budget-pixel: var(--font-silkscreen), monospace;
+}
+
 /* Mobile date input normalization to prevent overflow */
 input[type="date"] {
   -webkit-appearance: none;

@@ -1,7 +1,37 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Check, Pencil, Plus, Search, Trash2 } from "lucide-react";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
+import {
+  CategoryChip,
+  CategoryDot,
+  KpiCard,
+  MonthSwitcher,
+  PageHeader,
+  cardClass,
+  cardTitleClass,
+  containerClass,
+  fieldBaseClass,
+  fieldClass,
+  iconButtonClass,
+  labelClass,
+  pageClass,
+  primaryButtonClass,
+  secondaryButtonClass,
+} from "@/components/budget/ui";
+import {
+  currentMonthKey,
+  formatDayLong,
+  formatDayShort,
+  formatEUR,
+  formatMonth,
+  formatPct,
+  monthKey,
+  shiftMonth,
+  toNumber,
+  todayISO,
+} from "@/lib/budget/format";
 
 type TxRow = {
   id: string;
@@ -31,42 +61,27 @@ const categories = [
   "Autres",
 ] as const;
 
-const categoryColors: Record<string, string> = {
-  Loisir: "bg-purple-200",
-  Logement: "bg-green-200",
-  "Santé/bien-être": "bg-red-200",
-  Transport: "bg-yellow-200",
-  Alimentation: "bg-blue-200",
-  "Frais bancaires exceptionnels": "bg-orange-200",
-  Abonnement: "bg-teal-200",
-  Retrait: "bg-gray-400",
-  Autres: "bg-gray-200",
-};
-const softCategoryColors: Record<string, string> = {
-  Loisir: "bg-purple-50 dark:bg-purple-900/30",
-  Logement: "bg-green-50 dark:bg-green-900/30",
-  "Santé/bien-être": "bg-red-50 dark:bg-red-900/30",
-  Transport: "bg-yellow-50 dark:bg-yellow-900/30",
-  Alimentation: "bg-blue-50 dark:bg-blue-900/30",
-  "Frais bancaires exceptionnels": "bg-orange-50 dark:bg-orange-900/30",
-  Abonnement: "bg-teal-50 dark:bg-teal-900/30",
-  Retrait: "bg-gray-50 dark:bg-gray-800/40",
-  Autres: "bg-gray-50 dark:bg-gray-800/40",
-};
+const emptyForm = (): Transaction => ({ description: "", amount: "", category: "", date: todayISO() });
+const byDateDesc = (a: Transaction, b: Transaction) => b.date.localeCompare(a.date);
+const sumAmounts = (list: Transaction[]) => list.reduce((sum, t) => sum + toNumber(t.amount), 0);
+
+const th = "border-b border-budget-line bg-budget-raised px-4 py-3 text-xs font-semibold uppercase tracking-[0.06em] text-budget-faint";
+const td = "border-b border-budget-line px-4 py-1.5 align-middle";
+const tf = "border-t border-budget-line-strong px-4 py-3.5";
 
 export default function BudgetTransactionsPage() {
   const supabase = useMemo(() => createSupabaseBrowserClient(), []);
+  const formRef = useRef<HTMLFormElement>(null);
 
   const [transactions, setTransactions] = useState<Transaction[]>([]);
-  const [formData, setFormData] = useState<Transaction>({
-    description: "",
-    amount: "",
-    category: "",
-    date: new Date().toISOString().split("T")[0],
-  });
+  const [formData, setFormData] = useState<Transaction>(emptyForm);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [fetching, setFetching] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [month, setMonth] = useState(currentMonthKey);
+  const [query, setQuery] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState("");
 
   useEffect(() => {
     const fetchTransactions = async () => {
@@ -76,6 +91,7 @@ export default function BudgetTransactionsPage() {
       } = await supabase.auth.getUser();
       if (!user) {
         setTransactions([]);
+        setFetching(false);
         return;
       }
       const { data, error } = await supabase
@@ -86,9 +102,7 @@ export default function BudgetTransactionsPage() {
 
       if (error) {
         setError(error.message);
-        return;
-      }
-      if (data) {
+      } else if (data) {
         const mapped: Transaction[] = data.map((t: TxRow) => ({
           id: String(t.id),
           description: t.desc,
@@ -98,6 +112,7 @@ export default function BudgetTransactionsPage() {
         }));
         setTransactions(mapped);
       }
+      setFetching(false);
     };
     fetchTransactions();
   }, [supabase]);
@@ -126,12 +141,7 @@ export default function BudgetTransactionsPage() {
         if (error) throw error;
 
         setTransactions((prev) =>
-          prev
-            .map((t) => (t.id === editingId ? { ...formData, id: editingId } : t))
-            .sort(
-              (a, b) =>
-                new Date(b.date).getTime() - new Date(a.date).getTime()
-            )
+          prev.map((t) => (t.id === editingId ? { ...formData, id: editingId } : t)).sort(byDateDesc)
         );
         setEditingId(null);
       } else {
@@ -149,21 +159,13 @@ export default function BudgetTransactionsPage() {
             category: data.category,
             date: data.date,
           };
-          setTransactions((prev) =>
-            [...prev, inserted].sort(
-              (a, b) =>
-                new Date(b.date).getTime() - new Date(a.date).getTime()
-            )
-          );
+          setTransactions((prev) => [...prev, inserted].sort(byDateDesc));
         }
       }
 
-      setFormData({
-        description: "",
-        amount: "",
-        category: "",
-        date: new Date().toISOString().split("T")[0],
-      });
+      // Affiche le mois de l'opération enregistrée pour qu'elle reste visible.
+      setMonth(monthKey(formData.date));
+      setFormData(emptyForm());
     } catch (err: any) {
       setError(err.message ?? "Une erreur est survenue.");
     } finally {
@@ -173,171 +175,320 @@ export default function BudgetTransactionsPage() {
 
   const handleDelete = async (transaction?: Transaction) => {
     if (!transaction?.id) return;
-    const confirmText = `Confirmer la suppression:\n\nDescription: ${transaction.description}\nMontant: ${transaction.amount} €\nCatégorie: ${transaction.category}\nDate: ${new Date(transaction.date).toLocaleDateString()}`;
+    const confirmText = `Confirmer la suppression :\n\nDescription : ${transaction.description}\nMontant : ${formatEUR(toNumber(transaction.amount))}\nCatégorie : ${transaction.category}\nDate : ${formatDayLong(transaction.date)}`;
     if (typeof window !== "undefined" && !window.confirm(confirmText)) return;
     const userId = (await supabase.auth.getUser()).data.user?.id;
     const { error } = await supabase.from("transactions").delete().eq("id", transaction.id).eq("user_id", userId);
-    if (!error) {
-      setTransactions((prev) => prev.filter((t) => t.id !== transaction.id));
+    if (error) {
+      setError(error.message);
+      return;
     }
+    setTransactions((prev) => prev.filter((t) => t.id !== transaction.id));
   };
 
   const handleEdit = (transaction: Transaction) => {
     setFormData(transaction);
     setEditingId(transaction.id || null);
-    if (typeof window !== "undefined") {
-      window.scrollTo({ top: 0, behavior: "smooth" });
-    }
+    formRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
   };
 
-  const getTotalForCurrentMonth = () => {
-    const today = new Date();
-    const currentMonth = today.getMonth() + 1;
-    const currentYear = today.getFullYear();
-    const total = transactions
-      .filter((t) => {
-        const d = new Date(t.date);
-        return d.getFullYear() === currentYear && d.getMonth() + 1 === currentMonth;
-      })
-      .reduce((sum, t) => sum + (parseFloat(t.amount) || 0), 0);
-    return total.toFixed(2);
+  const handleCancelEdit = () => {
+    setEditingId(null);
+    setFormData(emptyForm());
   };
+
+  // --- Chiffres du mois affiché
+  const monthTx = useMemo(() => transactions.filter((t) => monthKey(t.date) === month), [transactions, month]);
+  const prevMonth = shiftMonth(month, -1);
+  const prevTotal = useMemo(
+    () => sumAmounts(transactions.filter((t) => monthKey(t.date) === prevMonth)),
+    [transactions, prevMonth]
+  );
+  const total = sumAmounts(monthTx);
+
+  const topCategory = useMemo(() => {
+    const sums = new Map<string, number>();
+    monthTx.forEach((t) => sums.set(t.category, (sums.get(t.category) ?? 0) + toNumber(t.amount)));
+    let best: [string, number] | null = null;
+    for (const entry of sums) if (!best || entry[1] > best[1]) best = entry;
+    return best;
+  }, [monthTx]);
+
+  const monthCategories = useMemo(() => Array.from(new Set(monthTx.map((t) => t.category))).sort(), [monthTx]);
+
+  const visible = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return monthTx.filter(
+      (t) => (!categoryFilter || t.category === categoryFilter) && (!q || t.description.toLowerCase().includes(q))
+    );
+  }, [monthTx, query, categoryFilter]);
+  const visibleTotal = sumAmounts(visible);
+  const isFiltered = visible.length !== monthTx.length;
+
+  // Le plus récent mois avec des opérations (la liste est triée par date décroissante).
+  const latestMonth = transactions[0] ? monthKey(transactions[0].date) : null;
+
+  const countLabel = (n: number) => `${n} opération${n > 1 ? "s" : ""}`;
 
   return (
-    <div className="p-4 sm:p-6">
-      <h1 className="text-xl sm:text-2xl font-bold text-left">Mes dépenses</h1>
+    <div className={pageClass}>
+      <div className={containerClass}>
+        <PageHeader eyebrow="Toutes tes sorties d'argent, mois par mois" title="Dépenses">
+          <MonthSwitcher month={month} onChange={setMonth} />
+        </PageHeader>
 
-      {error && (
-        <div className="mt-4 p-3 rounded bg-red-100 text-red-700 text-sm">{error}</div>
-      )}
-
-      <form onSubmit={handleSubmit} className="mt-4 p-4 bg-gray-100 dark:bg-neutral-800 rounded-lg space-y-3">
-        <p className="font-semibold text-sm sm:text-base">{editingId ? "Modifier une dépense" : "Ajouter une dépense"}</p>
-        <div className="grid gap-3 sm:grid-cols-2">
-          <input
-            type="text"
-            name="description"
-            placeholder="Description"
-            value={formData.description}
-            onChange={(e) => setFormData({ ...formData, description: e.target.value })}
-            required
-            className="p-2 border rounded bg-white dark:bg-neutral-900 min-w-0"
-          />
-          <input
-            type="number"
-            step="0.01"
-            name="amount"
-            placeholder="Montant"
-            value={formData.amount}
-            onChange={(e) => setFormData({ ...formData, amount: e.target.value })}
-            required
-            className="p-2 border rounded bg-white dark:bg-neutral-900 min-w-0"
-          />
-          <select
-            name="category"
-            value={formData.category}
-            onChange={(e) => setFormData({ ...formData, category: e.target.value })}
-            required
-            className="p-2 border rounded bg-white dark:bg-neutral-900 min-w-0"
-          >
-            <option value="" disabled>
-              Catégorie
-            </option>
-            {categories.map((category) => (
-              <option key={category} value={category}>
-                {category}
-              </option>
-            ))}
-          </select>
-          <div className="flex flex-col">
-            <input
-              type="date"
-              name="date"
-              value={formData.date}
-              onChange={(e) => setFormData({ ...formData, date: e.target.value })}
-              required
-              className="p-2 border rounded bg-white dark:bg-neutral-900 min-w-0 w-full overflow-hidden text-sm"
-            />
+        {error && (
+          <div role="alert" className="rounded-xl border border-[#5a2a3a] bg-[#3a2030] px-4 py-3 text-sm text-[#ffb3b3]">
+            {error}
           </div>
-        </div>
-        <button
-          type="submit"
-          disabled={loading}
-          className="bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white p-2 rounded w-full"
+        )}
+
+        <section aria-label="Résumé du mois" className="grid gap-4 sm:grid-cols-3">
+          <KpiCard label="Total du mois" value={formatEUR(total)} hint={countLabel(monthTx.length)} />
+          <KpiCard
+            label="Plus gros poste"
+            value={topCategory ? topCategory[0] : "—"}
+            hint={
+              topCategory
+                ? `${formatEUR(topCategory[1])} · ${formatPct(total ? topCategory[1] / total : 0)} du mois`
+                : "Aucune dépense ce mois-ci"
+            }
+          />
+          <KpiCard label="Mois précédent" value={formatEUR(prevTotal)} hint={formatMonth(prevMonth)} />
+        </section>
+
+        <form
+          ref={formRef}
+          onSubmit={handleSubmit}
+          aria-label={editingId ? "Modifier la dépense" : "Nouvelle dépense"}
+          className={`${cardClass} flex scroll-mt-6 flex-col gap-4 p-5 ${editingId ? "ring-2 ring-budget-accent/40" : ""}`}
         >
-          {editingId ? "Modifier" : "Ajouter"}
-        </button>
-      </form>
-
-      <div className="mt-4 p-4 bg-red-100 dark:bg-red-900 rounded-lg text-red-800 dark:text-red-200 font-bold text-lg">
-        Total des dépenses du mois : {getTotalForCurrentMonth()} €
-      </div>
-
-      {/* Vue cartes mobile */}
-      <div className="mt-6 space-y-3 sm:hidden">
-        {transactions.map((t) => (
-          <div
-            key={t.id}
-            className={`rounded border border-gray-300 dark:border-neutral-700 p-3 flex justify-between gap-3 ${softCategoryColors[t.category] || 'bg-white dark:bg-neutral-900'}`}
-          >
-            <div className="flex flex-col min-w-0 text-sm">
-              <p className="font-medium truncate">{t.description}</p>
-              <p className="text-xs text-gray-600 dark:text-gray-400 truncate">
-                {new Date(t.date).toLocaleDateString()} • {t.category}
-              </p>
-              <div className="mt-2">
-                <button
-                  onClick={() => handleEdit(t)}
-                  className="text-blue-600 hover:text-blue-800 text-xs"
-                  aria-label="Modifier dépense"
-                >
-                  ✏️ Modifier
-                </button>
-              </div>
-            </div>
-            <div className="flex flex-col items-end justify-between">
-              <p className="font-semibold text-sm">{t.amount} €</p>
-              <button
-                onClick={() => handleDelete(t)}
-                className="text-red-600 hover:text-red-800 text-xs"
-                aria-label="Supprimer dépense"
-              >
-                🗑️ Supprimer
+          <div className="flex items-center justify-between gap-3">
+            <h2 className={cardTitleClass}>{editingId ? "Modifier la dépense" : "Nouvelle dépense"}</h2>
+            {editingId && (
+              <button type="button" onClick={handleCancelEdit} className={secondaryButtonClass}>
+                Annuler
               </button>
+            )}
+          </div>
+          <div className="flex flex-wrap items-end gap-3">
+            <label className={`${labelClass} flex-[2_1_220px]`}>
+              Description
+              <input
+                type="text"
+                name="description"
+                placeholder="Ex. Franprix, Navigo…"
+                value={formData.description}
+                onChange={(e) => setFormData({ ...formData, description: e.target.value })}
+                required
+                className={fieldClass}
+              />
+            </label>
+            <label className={`${labelClass} flex-[1_1_120px]`}>
+              Montant (€)
+              <input
+                type="number"
+                step="0.01"
+                inputMode="decimal"
+                name="amount"
+                placeholder="0,00"
+                value={formData.amount}
+                onChange={(e) => setFormData({ ...formData, amount: e.target.value })}
+                required
+                className={`${fieldClass} text-right tabular-nums`}
+              />
+            </label>
+            <label className={`${labelClass} flex-[1_1_170px]`}>
+              Catégorie
+              <select
+                name="category"
+                value={formData.category}
+                onChange={(e) => setFormData({ ...formData, category: e.target.value })}
+                required
+                className={fieldClass}
+              >
+                <option value="" disabled>
+                  Choisir…
+                </option>
+                {categories.map((category) => (
+                  <option key={category} value={category}>
+                    {category}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className={`${labelClass} flex-[1_1_150px]`}>
+              Date
+              <input
+                type="date"
+                name="date"
+                value={formData.date}
+                onChange={(e) => setFormData({ ...formData, date: e.target.value })}
+                required
+                className={fieldClass}
+              />
+            </label>
+            <button type="submit" disabled={loading} className={primaryButtonClass}>
+              {editingId ? <Check size={18} aria-hidden /> : <Plus size={18} aria-hidden />}
+              {editingId ? "Enregistrer" : "Ajouter"}
+            </button>
+          </div>
+        </form>
+
+        <section aria-label="Opérations du mois" className={`${cardClass} overflow-hidden`}>
+          <div className="flex flex-wrap items-center justify-between gap-3 p-4 sm:px-5">
+            <h2 className={cardTitleClass}>
+              Opérations <span className="font-budget text-sm font-medium text-budget-muted">· {visible.length}</span>
+            </h2>
+            <div className="flex w-full flex-wrap gap-2 sm:w-auto">
+              <label className="relative flex min-w-0 flex-1 items-center sm:flex-none">
+                <Search size={16} aria-hidden className="pointer-events-none absolute left-3 text-budget-faint" />
+                <input
+                  type="search"
+                  aria-label="Rechercher une opération"
+                  placeholder="Rechercher"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  className={`${fieldClass} pl-9 text-sm sm:w-52`}
+                />
+              </label>
+              <select
+                aria-label="Filtrer par catégorie"
+                value={categoryFilter}
+                onChange={(e) => setCategoryFilter(e.target.value)}
+                className={`${fieldBaseClass} flex-1 text-sm sm:flex-none`}
+              >
+                <option value="">Toutes catégories</option>
+                {monthCategories.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
             </div>
           </div>
-        ))}
-      </div>
-      {/* Tableau desktop */}
-      <div className="mt-4 overflow-x-auto hidden sm:block table-wrapper">
-        <table className="w-full border-collapse border border-gray-300 dark:border-neutral-700 text-sm">
-        <thead>
-          <tr className="bg-gray-200 dark:bg-neutral-800 border border-black dark:border-neutral-700">
-            <th className="text-center p-2 border border-black dark:border-neutral-700">Description</th>
-            <th className="text-center p-2 border border-black dark:border-neutral-700">Montant (€)</th>
-            <th className="text-center p-2 border border-black dark:border-neutral-700">Catégorie</th>
-            <th className="text-center p-2 border border-black dark:border-neutral-700">Date</th>
-            <th className="text-center p-2 border border-black dark:border-neutral-700">Actions</th>
-          </tr>
-        </thead>
-          <tbody>
-            {transactions.map((t) => (
-              <tr
-                key={t.id}
-                className={`${categoryColors[t.category] || "bg-white dark:bg-neutral-900"} border border-black dark:border-neutral-700 dark:text-black`}
-              >
-                <td className="text-center p-2 border border-black dark:border-neutral-700 whitespace-nowrap max-w-[180px] truncate" title={t.description}>{t.description}</td>
-                <td className="text-center p-2 border border-black dark:border-neutral-700 whitespace-nowrap">{t.amount}</td>
-                <td className="text-center p-2 border border-black dark:border-neutral-700 whitespace-nowrap">{t.category}</td>
-                <td className="text-center p-2 border border-black dark:border-neutral-700 whitespace-nowrap">{new Date(t.date).toLocaleDateString()}</td>
-                <td className="text-center p-2 border border-black dark:border-neutral-700 space-x-2 whitespace-nowrap">
-                  <button onClick={() => handleEdit(t)} className="text-blue-600 hover:text-blue-800">✏️</button>
-                  <button onClick={() => handleDelete(t)} className="text-red-600 hover:text-red-800">🗑️</button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+
+          {fetching ? (
+            <p className="border-t border-budget-line px-5 py-8 text-sm text-budget-muted">Chargement…</p>
+          ) : monthTx.length === 0 ? (
+            <div className="flex flex-col items-center gap-3 border-t border-budget-line px-5 py-10 text-center">
+              <p className="font-budget-display text-base font-semibold text-budget-strong">
+                Aucune dépense en {formatMonth(month).toLowerCase()}
+              </p>
+              {latestMonth && latestMonth !== month && (
+                <button type="button" onClick={() => setMonth(latestMonth)} className={secondaryButtonClass}>
+                  Voir {formatMonth(latestMonth).toLowerCase()}, le dernier mois renseigné
+                </button>
+              )}
+            </div>
+          ) : visible.length === 0 ? (
+            <p className="border-t border-budget-line px-5 py-8 text-sm text-budget-muted">
+              Aucune opération ne correspond à ta recherche.
+            </p>
+          ) : (
+            <>
+              {/* Liste mobile */}
+              <ul className="border-t border-budget-line sm:hidden">
+                {visible.map((t) => (
+                  <li key={t.id} className="flex items-center gap-2 border-b border-budget-line py-2 pl-4 pr-2">
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate font-medium text-budget-strong">{t.description}</p>
+                      <p className="mt-0.5 flex items-center gap-2 text-xs text-budget-muted">
+                        <CategoryDot category={t.category} />
+                        <span className="truncate">
+                          {t.category} · {formatDayShort(t.date)}
+                        </span>
+                      </p>
+                    </div>
+                    <span className="whitespace-nowrap font-semibold tabular-nums text-budget-strong">
+                      −{formatEUR(toNumber(t.amount))}
+                    </span>
+                    <button type="button" onClick={() => handleEdit(t)} aria-label={`Modifier ${t.description}`} className={iconButtonClass}>
+                      <Pencil size={17} aria-hidden />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDelete(t)}
+                      aria-label={`Supprimer ${t.description}`}
+                      className={`${iconButtonClass} hover:text-budget-danger`}
+                    >
+                      <Trash2 size={17} aria-hidden />
+                    </button>
+                  </li>
+                ))}
+                <li className="flex items-center justify-between px-4 py-3.5 font-semibold text-budget-strong">
+                  <span>{isFiltered ? "Total filtré" : "Total"}</span>
+                  <span className="tabular-nums">−{formatEUR(visibleTotal)}</span>
+                </li>
+              </ul>
+
+              {/* Tableau à partir de la tablette */}
+              <div className="hidden overflow-x-auto sm:block">
+                <table className="w-full min-w-[640px] border-separate border-spacing-0 text-sm">
+                  <thead>
+                    <tr>
+                      <th scope="col" className={`${th} w-[14%] text-left`}>Date</th>
+                      <th scope="col" className={`${th} w-[34%] text-left`}>Description</th>
+                      <th scope="col" className={`${th} w-[26%] text-left`}>Catégorie</th>
+                      <th scope="col" className={`${th} w-[14%] text-right`}>Montant</th>
+                      <th scope="col" className={`${th} w-[12%]`}>
+                        <span className="sr-only">Actions</span>
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="[&>tr:last-child>*]:border-b-0">
+                    {visible.map((t) => (
+                      <tr key={t.id} className="hover:bg-budget-raised">
+                        <td className={`${td} whitespace-nowrap text-budget-muted`}>{formatDayShort(t.date)}</td>
+                        <th
+                          scope="row"
+                          title={t.description}
+                          className={`${td} max-w-[280px] truncate text-left font-medium text-budget-strong`}
+                        >
+                          {t.description}
+                        </th>
+                        <td className={td}>
+                          <CategoryChip category={t.category} />
+                        </td>
+                        <td className={`${td} whitespace-nowrap text-right font-semibold tabular-nums text-budget-strong`}>
+                          −{formatEUR(toNumber(t.amount))}
+                        </td>
+                        <td className={`${td} text-right`}>
+                          <div className="inline-flex gap-0.5">
+                            <button type="button" onClick={() => handleEdit(t)} aria-label={`Modifier ${t.description}`} className={iconButtonClass}>
+                              <Pencil size={17} aria-hidden />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDelete(t)}
+                              aria-label={`Supprimer ${t.description}`}
+                              className={`${iconButtonClass} hover:text-budget-danger`}
+                            >
+                              <Trash2 size={17} aria-hidden />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr>
+                      <th scope="row" className={`${tf} text-left font-semibold text-budget-strong`}>
+                        {isFiltered ? "Total filtré" : "Total"}
+                      </th>
+                      <td className={tf} />
+                      <td className={tf} />
+                      <td className={`${tf} whitespace-nowrap text-right font-bold tabular-nums text-budget-strong`}>
+                        −{formatEUR(visibleTotal)}
+                      </td>
+                      <td className={tf} />
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </>
+          )}
+        </section>
       </div>
     </div>
   );
