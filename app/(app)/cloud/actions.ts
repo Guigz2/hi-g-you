@@ -79,14 +79,14 @@ export async function listFolder(folderId: string | null) {
   if (!user) return { folders: [], files: [] };
   let foldersQuery = supabase
     .from("folders")
-    .select("id,name,path,parent_id")
+    .select("id,name,path,parent_id,color")
     .eq("user_id", user.id)
     .eq("is_trashed", false);
   if (folderId === null) foldersQuery = foldersQuery.is("parent_id", null); else foldersQuery = foldersQuery.eq("parent_id", folderId);
 
   let filesQuery = supabase
     .from("files")
-    .select("id,name,ext,mime,size,is_trashed")
+    .select("id,name,ext,mime,size,is_trashed,storage_path")
     .eq("user_id", user.id)
     .eq("is_trashed", false);
   if (folderId === null) filesQuery = filesQuery.is("folder_id", null); else filesQuery = filesQuery.eq("folder_id", folderId);
@@ -112,24 +112,20 @@ export async function getFolderBreadcrumb(folderId: string | null) {
 
   if (!folder) return [];
 
-  // Parse the path to build breadcrumb
-  const pathParts = folder.path.split('/').filter(Boolean);
+  // Tous les dossiers parents en une requête, à partir du chemin
+  const parts = folder.path.split("/").filter(Boolean);
+  const prefixes = parts.map((_: string, i: number) => "/" + parts.slice(0, i + 1).join("/"));
+  const { data: chain } = await supabase
+    .from("folders")
+    .select("id,name,path")
+    .eq("user_id", user.id)
+    .eq("is_trashed", false)
+    .in("path", prefixes);
+  const byPath = new Map<string, { id: string; name: string }>((chain || []).map((c: { id: string; name: string; path: string }) => [c.path, c]));
   const breadcrumb: Array<{ id: string | null; name: string }> = [{ id: null, name: "Mon Drive" }];
-
-  // For each part of the path, we need to find the folder ID
-  let currentPath = "";
-  for (const part of pathParts) {
-    currentPath += "/" + part;
-    const { data: pathFolder } = await supabase
-      .from("folders")
-      .select("id,name")
-      .eq("path", currentPath)
-      .eq("user_id", user.id)
-      .maybeSingle();
-    
-    if (pathFolder) {
-      breadcrumb.push({ id: pathFolder.id, name: pathFolder.name });
-    }
+  for (const p of prefixes) {
+    const c = byPath.get(p);
+    if (c) breadcrumb.push({ id: c.id, name: c.name });
   }
 
   return breadcrumb;
@@ -160,18 +156,22 @@ export async function uploadMetadata(folderId: string | null, originalName: stri
   const safeFileName = extForStorage ? `${safeBase}.${extForStorage}` : safeBase;
   // storage path using uuid + sanitized filename segment
   const storagePath = `${user.id}/${folderId || "root"}/${randomUUID()}-${safeFileName}`;
-  const { error } = await supabase.from("files").insert({
-    user_id: user.id,
-    folder_id: folderId,
-    name: finalName,
-    ext,
-    mime,
-    size,
-    storage_path: storagePath,
-  });
+  const { data: inserted, error } = await supabase
+    .from("files")
+    .insert({
+      user_id: user.id,
+      folder_id: folderId,
+      name: finalName,
+      ext,
+      mime,
+      size,
+      storage_path: storagePath,
+    })
+    .select("id")
+    .single();
   if (error) throw new Error(error.message);
   revalidatePath("/cloud");
-  return { finalName, storagePath };
+  return { id: inserted.id as string, finalName, storagePath };
 }
 
 export async function trashFile(id: string) {
@@ -239,7 +239,7 @@ export async function listTrash() {
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return { folders: [], files: [] };
   const [{ data: folders }, { data: files }] = await Promise.all([
-    supabase.from("folders").select("id,name,parent_id,path").eq("user_id", user.id).eq("is_trashed", true).order("name"),
+    supabase.from("folders").select("id,name,parent_id,path,color").eq("user_id", user.id).eq("is_trashed", true).order("name"),
     supabase.from("files").select("id,name,folder_id,ext,mime,size,storage_path").eq("user_id", user.id).eq("is_trashed", true).order("name"),
   ]);
   return { folders: folders || [], files: files || [] };
@@ -472,6 +472,7 @@ async function resolveFolderPathRaw(userId: string, path: string) {
     .select("id")
     .eq("user_id", userId)
     .eq("path", path)
+    .eq("is_trashed", false)
     .maybeSingle();
   return folder?.id || null;
 }
@@ -521,7 +522,7 @@ export async function moveFolder(id: string, targetParentPath: string) {
   const targetPathTrim = targetParentPath.trim();
   const newParentId = await resolveFolderPathRaw(user.id, targetPathTrim);
   // Safety: cannot move into own subtree
-  if (targetPathTrim.startsWith(folder.path + "/")) throw new Error("Impossible de déplacer dans un sous-dossier du dossier lui-même");
+  if (targetPathTrim === folder.path || targetPathTrim.startsWith(folder.path + "/")) throw new Error("Impossible de déplacer dans un sous-dossier du dossier lui-même");
   // Siblings collisions in new parent
   let siblingsQuery = supabase.from("folders").select("name").eq("user_id", user.id).eq("is_trashed", false);
   if (newParentId === null) siblingsQuery = siblingsQuery.is("parent_id", null); else siblingsQuery = siblingsQuery.eq("parent_id", newParentId);
@@ -740,7 +741,7 @@ export async function searchFiles(opts: SearchOptions) {
   // Base query (name like) & mime prefix
   let filesQuery = supabase
     .from("files")
-    .select("id,name,ext,mime,size,folder_id")
+    .select("id,name,ext,mime,size,folder_id,storage_path")
     .eq("user_id", user.id)
     .eq("is_trashed", false)
     .order("name")
@@ -779,5 +780,45 @@ export async function searchFiles(opts: SearchOptions) {
     });
   }
 
-  return filtered.map(f => ({ ...f, tags: tagsByFile[f.id] || [] }));
+  // Emplacement de chaque résultat (chemin du dossier parent)
+  const folderIds = Array.from(new Set(filtered.map((f) => f.folder_id).filter(Boolean))) as string[];
+  const pathById = new Map<string, string>();
+  if (folderIds.length) {
+    const { data: parents } = await supabase.from("folders").select("id,path").eq("user_id", user.id).in("id", folderIds);
+    (parents || []).forEach((p) => pathById.set(p.id, p.path));
+  }
+
+  return filtered.map(f => ({
+    ...f,
+    tags: tagsByFile[f.id] || [],
+    folder_path: f.folder_id ? pathById.get(f.folder_id) ?? null : "/",
+  }));
+}
+
+// --- Utilitaires pour l'interface ---
+
+/** Tous les dossiers actifs, pour l'arborescence de « Déplacer vers… ». */
+export async function listAllFolders() {
+  const supabase = await createSupabaseServerClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return [];
+  const { data, error } = await supabase
+    .from("folders")
+    .select("id,name,path,parent_id,color")
+    .eq("user_id", user.id)
+    .eq("is_trashed", false)
+    .order("path");
+  if (error) throw new Error(error.message);
+  return data || [];
+}
+
+/** Supprime la fiche d'un fichier dont l'envoi a échoué, pour ne pas laisser de fichier fantôme. */
+export async function discardUpload(fileId: string) {
+  const supabase = await createSupabaseServerClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) throw new Error("Non authentifié");
+  const { error } = await supabase.from("files").delete().match({ id: fileId, user_id: user.id });
+  if (error) throw new Error(error.message);
+  revalidatePath("/cloud");
+  return { id: fileId };
 }
