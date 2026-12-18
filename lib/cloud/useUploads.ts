@@ -18,7 +18,7 @@ export type UploadItem = {
 /**
  * Envoie le fichier au stockage Supabase avec suivi de progression.
  * Même requête que supabase-js (POST /storage/v1/object), mais en XMLHttpRequest
- * pour connaître l'avancement. En cas d'erreur réseau, repli sur supabase-js.
+ * pour connaître l'avancement. En cas d'échec, repli sur supabase-js.
  */
 async function uploadWithProgress(
   supabase: ReturnType<typeof createSupabaseBrowserClient>,
@@ -32,15 +32,21 @@ async function uploadWithProgress(
     data: { session },
   } = await supabase.auth.getSession();
 
+  // Envoi d'origine via supabase-js (sans progression).
   const fallback = async () => {
     const { error } = await supabase.storage.from(STORAGE_BUCKET).upload(storagePath, file, { upsert: false });
-    if (error) throw new Error(error.message);
+    if (error) {
+      if (/bucket not found/i.test(error.message)) {
+        throw new Error(`Espace de stockage « ${STORAGE_BUCKET} » introuvable dans Supabase`);
+      }
+      throw new Error(error.message);
+    }
     onProgress(1);
   };
 
   if (!base || !anonKey || !session) return fallback();
 
-  const status = await new Promise<number>((resolve, reject) => {
+  const ok = await new Promise<boolean>((resolve) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `${base}/storage/v1/object/${STORAGE_BUCKET}/${storagePath}`);
     xhr.setRequestHeader("Authorization", `Bearer ${session.access_token}`);
@@ -49,23 +55,19 @@ async function uploadWithProgress(
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) onProgress(e.loaded / e.total);
     };
-    xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) return resolve(xhr.status);
-      let message = `Erreur ${xhr.status}`;
-      try {
-        const body = JSON.parse(xhr.responseText);
-        message = body.message || body.error || message;
-      } catch {}
-      reject(new Error(message));
-    };
-    xhr.onerror = () => resolve(0); // réseau ou CORS : on retente avec supabase-js
+    // Au moindre échec (réseau, CORS ou réponse d'erreur), on retente avec supabase-js.
+    xhr.onload = () => resolve(xhr.status >= 200 && xhr.status < 300);
+    xhr.onerror = () => resolve(false);
     const form = new FormData();
     form.append("cacheControl", "3600");
     form.append("", file);
     xhr.send(form);
   });
 
-  if (status === 0) return fallback();
+  if (!ok) {
+    onProgress(0);
+    return fallback();
+  }
   onProgress(1);
 }
 
