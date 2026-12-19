@@ -1,9 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { Building2, CalendarClock, Columns3, ExternalLink, Pencil, Plus, Trash2, X } from "lucide-react";
-import { deleteListing, listListings, setListingStatus } from "@/app/(app)/appart/actions";
+import { Building2, CalendarClock, Columns3, ExternalLink, Loader2, Pencil, Plus, RefreshCw, Trash2, TrendingDown, TrendingUp, TriangleAlert, X } from "lucide-react";
+import { acceptCheckedPrice, checkListing, deleteListing, getPlaceMarket, listListings, setListingStatus } from "@/app/(app)/appart/actions";
 import { errorBoxClass, fieldBaseClass, primaryButtonClass, secondaryButtonClass } from "@/components/budget/ui";
 import { ConfirmDialog, Dialog } from "@/components/cloud/Dialog";
 import ItemMenu from "@/components/cloud/ItemMenu";
@@ -11,7 +11,8 @@ import ListingDialog, { type ListingDialogMode } from "@/components/appart/Listi
 import { formatDateTime, formatRelative } from "@/lib/cloud/dates";
 import { area, euro, pricePerM2, ppmLabel } from "@/lib/appart/format";
 import { detectSite, siteName } from "@/lib/appart/sites";
-import { STATUSES, statusOf, type Listing, type ListingStatus } from "@/lib/appart/types";
+import { gapInk, gapSentence, gapShort, marketGap, placeKey, type MarketGap } from "@/lib/appart/market";
+import { STATUSES, statusOf, type Listing, type ListingStatus, type MarketStats } from "@/lib/appart/types";
 
 type Sort = "recent" | "price" | "ppm" | "surface";
 const SORTS: { id: Sort; label: string }[] = [
@@ -20,6 +21,17 @@ const SORTS: { id: Sort; label: string }[] = [
   { id: "ppm", label: "€/m² croissant" },
   { id: "surface", label: "Plus grandes" },
 ];
+
+/** Une annonce est revérifiée au plus une fois toutes les 20 h, quand on ouvre la page. */
+const RECHECK_MS = 20 * 3600_000;
+const isDue = (l: Listing) => l.status !== "ecartee" && (!l.checked_at || Date.now() - new Date(l.checked_at).getTime() > RECHECK_MS);
+
+/** Prix relevé sur le site différent du prix enregistré (écarts de plus de 30 % ignorés : lecture probablement fausse). */
+const priceMove = (l: Listing) => {
+  if (l.check_state !== "ok" || !l.checked_price || !l.price) return null;
+  const d = (l.checked_price - l.price) / l.price;
+  return Math.abs(d) >= 0.005 && Math.abs(d) <= 0.3 ? d : null;
+};
 
 const DPE_COLORS: Record<string, string> = { A: "#2e9e5b", B: "#55b04b", C: "#a6c43c", D: "#f2c14e", E: "#f0a03c", F: "#e8743b", G: "#d9483b" };
 
@@ -34,17 +46,77 @@ export default function ListingsView() {
   const [comparing, setComparing] = useState(false);
   const [editMode, setEditMode] = useState<ListingDialogMode | null>(null);
   const [toDelete, setToDelete] = useState<Listing | null>(null);
+  const [checking, setChecking] = useState<{ done: number; total: number } | null>(null);
+  const [checkError, setCheckError] = useState<string | null>(null);
+  const [markets, setMarkets] = useState<Record<string, MarketStats | null>>({});
+  const requested = useRef(new Set<string>());
+  const started = useRef(false);
+
+  /** Vérifie les liens, deux annonces à la fois ; s'arrête si la base n'a pas encore les colonnes du lot 2. */
+  const runChecks = useCallback(async (targets: Listing[]) => {
+    if (!targets.length) return;
+    const queue = [...targets];
+    let done = 0;
+    let stop = false;
+    setCheckError(null);
+    setChecking({ done, total: targets.length });
+    const worker = async () => {
+      while (queue.length && !stop) {
+        const l = queue.shift()!;
+        try {
+          const updated = await checkListing(l.id);
+          setListings((prev) => prev.map((x) => (x.id === updated.id ? { ...updated, status: x.status, visit_at: x.visit_at } : x)));
+        } catch (e: any) {
+          if (/appart-lot2\.sql/.test(e?.message ?? "")) {
+            stop = true;
+            setCheckError(e.message);
+          }
+        }
+        done += 1;
+        setChecking({ done, total: targets.length });
+      }
+    };
+    await Promise.all([worker(), worker()]);
+    setChecking(null);
+  }, []);
+
+  /** Ventes réelles des villes des annonces (une requête par lieu, trois à la fois). */
+  const loadMarkets = useCallback(async (list: Listing[]) => {
+    const places: { key: string; l: Listing }[] = [];
+    for (const l of list) {
+      const key = placeKey(l);
+      if (key && !requested.current.has(key)) {
+        requested.current.add(key);
+        places.push({ key, l });
+      }
+    }
+    const queue = places.slice(0, 10);
+    const worker = async () => {
+      while (queue.length) {
+        const { key, l } = queue.shift()!;
+        const res = await getPlaceMarket({ name: l.city, postcode: l.postcode }).catch(() => ({ stats: null }));
+        setMarkets((prev) => ({ ...prev, [key]: res.stats }));
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+  }, []);
 
   const load = useCallback(async () => {
     setError(null);
     try {
-      setListings(await listListings());
+      const list = await listListings();
+      setListings(list);
+      if (!started.current) {
+        started.current = true;
+        void loadMarkets(list.filter((l) => l.status !== "ecartee"));
+        void runChecks(list.filter(isDue));
+      }
     } catch (e: any) {
       setError(e?.message ?? "Impossible de charger tes annonces.");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [loadMarkets, runChecks]);
 
   useEffect(() => {
     void load();
@@ -79,11 +151,79 @@ export default function ListingsView() {
     }
   };
 
+  const acceptPrice = async (l: Listing) => {
+    try {
+      const updated = await acceptCheckedPrice(l.id);
+      setListings((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+    } catch (e: any) {
+      setError(e?.message ?? "Impossible de mettre à jour le prix.");
+    }
+  };
+
+  const gapOf = (l: Listing): MarketGap | null | undefined => {
+    const key = placeKey(l);
+    if (!key || !(key in markets)) return key ? undefined : null;
+    const m = markets[key];
+    return m ? marketGap(l, m) : null;
+  };
+
+  /** Cellule « Marché » : undefined = en cours de chargement, null = pas de données. */
+  const gapView = (l: Listing) => {
+    const g = gapOf(l);
+    if (g === undefined) return <span className="text-budget-faint">…</span>;
+    if (!g) return <span className="text-budget-faint">—</span>;
+    return (
+      <span className={`whitespace-nowrap font-semibold ${gapInk(g.gap)}`} title={`Prix au m² ${gapSentence(g)}.`}>
+        {gapShort(g.gap)}
+        <span className="sr-only"> : prix au m² {gapSentence(g)}</span>
+      </span>
+    );
+  };
+
+  /** Ce que la dernière vérification a trouvé de notable : annonce retirée ou prix changé. */
+  const checkNote = (l: Listing) => {
+    if (l.check_state === "gone")
+      return (
+        <span className="mt-0.5 inline-flex flex-wrap items-center gap-x-2 text-xs font-semibold text-[#ffb3b3]">
+          <span className="inline-flex items-center gap-1">
+            <TriangleAlert size={12} aria-hidden />
+            Plus en ligne
+          </span>
+          {l.status !== "ecartee" && (
+            <button type="button" onClick={() => changeStatus(l, "ecartee")} className="min-h-8 font-semibold text-budget-accent underline-offset-2 hover:underline">
+              Écarter
+            </button>
+          )}
+        </span>
+      );
+    const move = priceMove(l);
+    if (move === null) return null;
+    const Icon = move < 0 ? TrendingDown : TrendingUp;
+    return (
+      <span className={`mt-0.5 inline-flex flex-wrap items-center gap-x-2 text-xs font-semibold ${move < 0 ? "text-[#9fe7a0]" : "text-[#f2c14e]"}`}>
+        <span className="inline-flex items-center gap-1">
+          <Icon size={12} aria-hidden />
+          Prix affiché : {euro(l.checked_price)} ({move < 0 ? "−" : "+"}
+          {Math.round(Math.abs(move) * 100)} %)
+        </span>
+        <button type="button" onClick={() => acceptPrice(l)} className="min-h-8 font-semibold text-budget-accent underline-offset-2 hover:underline">
+          Mettre à jour
+        </button>
+      </span>
+    );
+  };
+
   const toggle = (id: string) =>
     setSelected((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : prev.length >= 4 ? prev : [...prev, id]));
 
   const active = listings.filter((l) => l.status !== "ecartee").length;
   const visits = listings.filter((l) => l.status === "visite_prevue" && l.visit_at && new Date(l.visit_at) >= new Date()).length;
+  const checkedToday = listings.filter((l) => l.status !== "ecartee" && l.checked_at && Date.now() - new Date(l.checked_at).getTime() < 24 * 3600_000);
+  const checkCounts = {
+    ok: checkedToday.filter((l) => l.check_state === "ok").length,
+    gone: checkedToday.filter((l) => l.check_state === "gone").length,
+    unknown: checkedToday.filter((l) => l.check_state === "blocked" || l.check_state === "error").length,
+  };
   const compared = selected.map((id) => listings.find((l) => l.id === id)).filter(Boolean) as Listing[];
 
   const menu = (l: Listing) => (
@@ -161,11 +301,43 @@ export default function ListingsView() {
             {loading ? "Chargement…" : `${active} annonce${active > 1 ? "s" : ""} en cours${visits ? ` · ${visits} visite${visits > 1 ? "s" : ""} à venir` : ""}`}
           </p>
         </div>
-        <Link href="/appart" className={primaryButtonClass}>
-          <Plus size={16} aria-hidden />
-          Ajouter une annonce
-        </Link>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => runChecks(listings.filter((l) => l.status !== "ecartee"))}
+            disabled={!!checking || loading || active === 0}
+            className={secondaryButtonClass}
+          >
+            <RefreshCw size={16} aria-hidden className={checking ? "animate-spin motion-reduce:animate-none" : ""} />
+            Vérifier les liens
+          </button>
+          <Link href="/appart" className={primaryButtonClass}>
+            <Plus size={16} aria-hidden />
+            Ajouter une annonce
+          </Link>
+        </div>
       </header>
+
+      <p aria-live="polite" className="-mt-2 flex min-h-5 flex-wrap items-center gap-x-1.5 text-[13px] text-budget-muted">
+        {checking ? (
+          <>
+            <Loader2 size={14} aria-hidden className="animate-spin motion-reduce:animate-none" />
+            Vérification des liens… {checking.done}/{checking.total}
+          </>
+        ) : checkedToday.length > 0 ? (
+          <>
+            <span>Liens vérifiés aujourd'hui :</span>
+            <span className="text-budget-soft">{checkCounts.ok} en ligne</span>
+            {checkCounts.gone > 0 && <span className="font-semibold text-[#ffb3b3]">· {checkCounts.gone} plus en ligne</span>}
+            {checkCounts.unknown > 0 && <span>· {checkCounts.unknown} non vérifiable{checkCounts.unknown > 1 ? "s" : ""} (le site bloque la lecture)</span>}
+          </>
+        ) : null}
+      </p>
+      {checkError && (
+        <p role="alert" className={errorBoxClass}>
+          {checkError}
+        </p>
+      )}
 
       <div className="flex flex-wrap items-center gap-2">
         <div role="group" aria-label="Filtrer par statut" className="flex flex-wrap gap-2">
@@ -232,7 +404,7 @@ export default function ListingsView() {
         <>
           {/* Tableau (tablette et ordinateur) */}
           <div className="relative hidden overflow-x-auto rounded-2xl border border-budget-line bg-budget-surface md:block">
-            <table className="w-full min-w-[820px] border-collapse text-sm">
+            <table className="w-full min-w-[900px] border-collapse text-sm">
               <caption className="sr-only">Mes annonces</caption>
               <thead>
                 <tr className="border-b border-budget-line text-left text-xs font-semibold text-budget-muted">
@@ -242,6 +414,11 @@ export default function ListingsView() {
                   <th scope="col" className="py-3 pr-3">Annonce</th>
                   <th scope="col" className="whitespace-nowrap py-3 pr-3 text-right">Prix</th>
                   <th scope="col" className="whitespace-nowrap py-3 pr-3 text-right">€/m²</th>
+                  <th scope="col" className="whitespace-nowrap py-3 pr-3 text-right">
+                    <abbr title="Écart du prix au m² avec la médiane des ventes réelles de la ville" className="no-underline">
+                      Marché
+                    </abbr>
+                  </th>
                   <th scope="col" className="whitespace-nowrap py-3 pr-3">Surface</th>
                   <th scope="col" className="py-3 pr-3">Ville</th>
                   <th scope="col" className="py-3 pr-3">DPE</th>
@@ -271,11 +448,13 @@ export default function ListingsView() {
                               {formatDateTime(l.visit_at)}
                             </span>
                           )}
+                          {checkNote(l)}
                         </span>
                       </span>
                     </td>
                     <td className="whitespace-nowrap py-3 pr-3 text-right font-semibold tabular-nums text-budget-strong">{euro(l.price)}</td>
                     <td className="whitespace-nowrap py-3 pr-3 text-right tabular-nums text-budget-soft">{ppmLabel(l.price, l.surface)}</td>
+                    <td className="whitespace-nowrap py-3 pr-3 text-right tabular-nums">{gapView(l)}</td>
                     <td className="whitespace-nowrap py-3 pr-3 text-budget-soft">
                       {area(l.surface)}
                       {l.rooms ? ` · ${l.rooms} p.` : ""}
@@ -301,11 +480,13 @@ export default function ListingsView() {
                       {l.title || "Annonce sans titre"}
                     </a>
                     <span className="text-[15px] font-bold tabular-nums text-budget-strong">
-                      {euro(l.price)} <span className="text-xs font-normal text-budget-muted">{ppmLabel(l.price, l.surface)}</span>
+                      {euro(l.price)} <span className="text-xs font-normal text-budget-muted">{ppmLabel(l.price, l.surface)}</span>{" "}
+                      <span className="text-xs">{gapView(l)}</span>
                     </span>
                     <span className="truncate text-xs text-budget-muted">
                       {[area(l.surface), l.rooms ? `${l.rooms} p.` : null, l.city].filter(Boolean).join(" · ")} · {sources(l)}
                     </span>
+                    {checkNote(l)}
                   </div>
                   {menu(l)}
                 </div>
@@ -324,12 +505,15 @@ export default function ListingsView() {
       )}
 
       <Dialog open={comparing} onClose={() => setComparing(false)} title="Comparer les annonces" size="full">
-        <CompareTable listings={compared} />
+        <CompareTable listings={compared} gapOf={gapOf} />
       </Dialog>
       <ListingDialog
         mode={editMode}
         onClose={() => setEditMode(null)}
-        onSaved={(saved) => setListings((prev) => prev.map((x) => (x.id === saved.id ? saved : x)))}
+        onSaved={(saved) => {
+          setListings((prev) => prev.map((x) => (x.id === saved.id ? saved : x)));
+          void loadMarkets([saved]);
+        }}
       />
       <ConfirmDialog
         open={toDelete !== null}
@@ -350,7 +534,7 @@ export default function ListingsView() {
 }
 
 /** Tableau côte à côte ; la meilleure valeur de chaque ligne chiffrée est mise en avant. */
-function CompareTable({ listings }: { listings: Listing[] }) {
+function CompareTable({ listings, gapOf }: { listings: Listing[]; gapOf: (l: Listing) => MarketGap | null | undefined }) {
   type Line = { label: string; value: (l: Listing) => string; num?: (l: Listing) => number | null; best?: "min" | "max" };
   const lines: Line[] = [
     { label: "Prix", value: (l) => euro(l.price), num: (l) => l.price, best: "min" },
@@ -360,6 +544,20 @@ function CompareTable({ listings }: { listings: Listing[] }) {
     { label: "Ville", value: (l) => [l.city, l.postcode].filter(Boolean).join(" ") || "—" },
     { label: "Étage", value: (l) => (l.floor === null ? "—" : l.floor === 0 ? "RDC" : `${l.floor}e`) },
     { label: "DPE", value: (l) => l.dpe ?? "—", num: (l) => (l.dpe ? l.dpe.charCodeAt(0) : null), best: "min" },
+    {
+      label: "Écart au marché",
+      value: (l) => {
+        const g = gapOf(l);
+        return g ? `${gapShort(g.gap)} (médiane ${g.median.toLocaleString("fr-FR")} €/m²)` : g === undefined ? "…" : "—";
+      },
+      num: (l) => gapOf(l)?.gap ?? null,
+      best: "min",
+    },
+    {
+      label: "En ligne",
+      value: (l) =>
+        l.check_state === "gone" ? "Plus en ligne" : l.check_state === "ok" ? "Oui" : l.check_state ? "Non vérifiable" : "Pas encore vérifié",
+    },
     { label: "Statut", value: (l) => statusOf(l.status).label },
     { label: "Note", value: (l) => l.note || "—" },
   ];

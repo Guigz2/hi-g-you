@@ -51,11 +51,10 @@ export async function middleware(req: NextRequest) {
 
   // If authenticated and trying to access auth routes, send to destination or home
   if (isAuthed && isAuthRoute) {
-    const redirectTarget = req.nextUrl.searchParams.get("redirectTo") || "/";
-    const nextUrl = req.nextUrl.clone();
-    nextUrl.pathname = redirectTarget;
-    nextUrl.search = "";
-    return NextResponse.redirect(nextUrl);
+    // La destination peut contenir des paramètres (ex. /appart?ajouter=…) ; on ne garde que les chemins du site.
+    const raw = req.nextUrl.searchParams.get("redirectTo") || "/";
+    const target = raw.startsWith("/") && !raw.startsWith("//") ? new URL(raw, req.nextUrl.origin) : new URL("/", req.nextUrl.origin);
+    return NextResponse.redirect(target);
   }
 
   return res;

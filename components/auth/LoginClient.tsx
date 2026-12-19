@@ -10,7 +10,9 @@ export default function LoginClient() {
   const [error, setError] = useState<string | null>(null);
   const router = useRouter();
   const searchParams = useSearchParams();
-  const redirectTo = searchParams.get("redirectTo") || "/";
+  // Seulement un chemin du site (jamais une adresse externe), paramètres compris : /appart?ajouter=…
+  const requested = searchParams.get("redirectTo") || "/";
+  const redirectTo = requested.startsWith("/") && !requested.startsWith("//") ? requested : "/";
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
