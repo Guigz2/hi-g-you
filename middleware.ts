@@ -33,6 +33,7 @@ export async function middleware(req: NextRequest) {
     "/tasking",
     "/profile",
     "/cloud",
+    "/appart",
     "/brief_dj"
   ];
   const isProtected = protectedPrefixes.some((p) => path.startsWith(p));
