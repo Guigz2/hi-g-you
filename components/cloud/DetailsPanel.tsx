@@ -1,11 +1,12 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { Check, ChevronLeft, ChevronRight, Copy, Download, FolderInput, Link2, Maximize2, Pencil, Plus, Trash2, X } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Copy, Download, FolderInput, Link2, Maximize2, Pencil, Plus, Star, Trash2, X } from "lucide-react";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import { STORAGE_BUCKET } from "@/lib/storage/config";
 import { fileKind, formatLocation, formatSize, previewKind, type CloudFile } from "@/lib/cloud/files";
 import { tagHex, type TagRef } from "@/lib/cloud/tags";
+import { formatDateTime } from "@/lib/cloud/dates";
 import { iconButtonClass, primaryButtonClass, secondaryButtonClass } from "@/components/budget/ui";
 import { Dialog } from "@/components/cloud/Dialog";
 import TagPicker from "@/components/cloud/TagPicker";
@@ -29,6 +30,7 @@ export default function DetailsPanel({
   onCreateTag,
   shareLink,
   onShare,
+  onToggleFavorite,
   onClose,
   onDownload,
   onMove,
@@ -46,6 +48,7 @@ export default function DetailsPanel({
   onCreateTag: (name: string) => Promise<void>;
   shareLink: ShareLink | null;
   onShare: () => void;
+  onToggleFavorite: () => void;
   onClose: () => void;
   onDownload: () => void;
   onMove: () => void;
@@ -183,6 +186,20 @@ export default function DetailsPanel({
         <div className="flex items-center justify-between">
           <h2 className="font-budget-display text-[17px] font-semibold text-budget-strong">Détails</h2>
           <div className="flex">
+            <button
+              type="button"
+              onClick={onToggleFavorite}
+              aria-pressed={!!file.is_favorite}
+              aria-label={file.is_favorite ? "Retirer des favoris" : "Ajouter aux favoris"}
+              title={file.is_favorite ? "Retirer des favoris" : "Ajouter aux favoris"}
+              className={
+                file.is_favorite
+                  ? "inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-[#f2c14e] transition-colors hover:bg-budget-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-budget-accent"
+                  : iconButtonClass
+              }
+            >
+              <Star size={18} aria-hidden fill={file.is_favorite ? "currentColor" : "none"} />
+            </button>
             {pk && (
               <button type="button" onClick={() => setExpanded(true)} aria-label="Aperçu en plein écran" className={iconButtonClass}>
                 <Maximize2 size={18} aria-hidden />
@@ -312,6 +329,18 @@ export default function DetailsPanel({
           <dd className="break-words text-budget-text">{file.mime || "Inconnu"}</dd>
           <dt className="text-budget-muted">Taille</dt>
           <dd className="text-budget-text">{formatSize(file.size)}</dd>
+          {file.created_at && (
+            <>
+              <dt className="text-budget-muted">Ajouté le</dt>
+              <dd className="text-budget-text">{formatDateTime(file.created_at)}</dd>
+            </>
+          )}
+          {file.updated_at && file.created_at && file.updated_at.slice(0, 16) !== file.created_at.slice(0, 16) && (
+            <>
+              <dt className="text-budget-muted">Modifié le</dt>
+              <dd className="text-budget-text">{formatDateTime(file.updated_at)}</dd>
+            </>
+          )}
         </dl>
 
         <button

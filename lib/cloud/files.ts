@@ -11,6 +11,10 @@ export type CloudFile = {
   folder_id?: string | null;
   folder_path?: string | null;
   tags?: TagRef[];
+  created_at?: string | null;
+  updated_at?: string | null;
+  is_favorite?: boolean;
+  trashed_at?: string | null;
 };
 
 export type CloudFolder = {
@@ -19,6 +23,8 @@ export type CloudFolder = {
   path: string;
   parent_id?: string | null;
   color?: string | null;
+  is_favorite?: boolean;
+  trashed_at?: string | null;
 };
 
 export type TypeFilter = "all" | "image" | "pdf" | "video" | "audio";

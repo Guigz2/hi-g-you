@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import {
   ChevronDown,
   ChevronRight,
+  Clock,
   Download,
   FolderClosed,
   FolderInput,
@@ -17,6 +18,7 @@ import {
   Pencil,
   Plus,
   Search,
+  Star,
   Tag,
   Trash2,
   Upload,
@@ -33,8 +35,10 @@ import {
   getFolderBreadcrumb,
   getStorageUsage,
   listAllFolders,
+  listFavorites,
   listFilesByTag,
   listFolder,
+  listRecentFiles,
   listTags,
   removeTagFromFiles,
   moveFile,
@@ -42,6 +46,7 @@ import {
   renameFile,
   renameFolder,
   searchFiles,
+  setFavorite,
   setFolderColor,
   trashMultipleFiles,
   trashMultipleFolders,
@@ -64,6 +69,7 @@ import { useUploads } from "@/lib/cloud/useUploads";
 import { notifyCloudChanged } from "@/lib/cloud/events";
 import { TAG_COLORS, nextTagColor, sortTags, tagHex, type TagRef } from "@/lib/cloud/tags";
 import type { StorageUsage } from "@/lib/cloud/storage";
+import { RECENCY_GROUPS, formatDateTime, formatRelative, recencyGroup } from "@/lib/cloud/dates";
 import { errorBoxClass, fieldClass, primaryButtonClass, secondaryButtonClass } from "@/components/budget/ui";
 import { ConfirmDialog, Dialog, PromptDialog } from "@/components/cloud/Dialog";
 import TagPicker, { type TagState } from "@/components/cloud/TagPicker";
@@ -78,7 +84,7 @@ type Crumb = { id: string | null; name: string };
 type Target = { id: string | null; path: string };
 /** "f:<id>" pour un fichier, "d:<id>" pour un dossier. */
 type Key = string;
-type SortBy = "name" | "size" | "type";
+type SortBy = "name" | "size" | "type" | "date";
 type PromptState =
   | null
   | { kind: "new" }
@@ -91,19 +97,27 @@ const fileKey = (id: string) => `f:${id}`;
 const folderKey = (id: string) => `d:${id}`;
 const idsOf = (keys: Key[], prefix: "f" | "d") => keys.filter((k) => k.startsWith(`${prefix}:`)).map((k) => k.slice(2));
 const plural = (n: number, word: string) => `${n} ${word}${n > 1 ? "s" : ""}`;
+const changedAt = (f: CloudFile) => f.updated_at ?? f.created_at ?? null;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const reveal = "opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100";
 const barButton =
   "inline-flex min-h-11 items-center gap-2 rounded-xl px-3 text-sm font-semibold text-budget-strong transition-colors hover:bg-budget-hover focus-visible:outline-2 focus-visible:outline-budget-accent";
 
-export default function DriveView() {
+/**
+ * Vue principale du Cloud.
+ * - mode « drive » : un dossier (/cloud?dossier=…) ou une étiquette (/cloud?tag=…) ;
+ * - « recents » et « favorites » : collections de fichiers venant de tous les dossiers.
+ */
+export default function DriveView({ mode = "drive" }: { mode?: "drive" | "recents" | "favorites" }) {
   const router = useRouter();
   const params = useSearchParams();
-  const folderId = params.get("dossier");
+  const folderId = mode === "drive" ? params.get("dossier") : null;
   /** Vue « fichiers d'une étiquette » (/cloud?tag=…), tous dossiers confondus. */
-  const tagId = folderId ? null : params.get("tag");
+  const tagId = mode === "drive" && !folderId ? params.get("tag") : null;
   const tagMode = tagId !== null;
+  const collection: "tag" | "recents" | "favorites" | null = mode === "recents" ? "recents" : mode === "favorites" ? "favorites" : tagMode ? "tag" : null;
+  const collectionMode = collection !== null;
   const supabase = useMemo(() => createSupabaseBrowserClient(), []);
 
   const [folders, setFolders] = useState<CloudFolder[]>([]);
@@ -157,6 +171,22 @@ export default function DriveView() {
       if (!quiet) setLoading(true);
       setError(null);
       try {
+        if (mode === "recents") {
+          const list = await listRecentFiles();
+          setCurrentTag(null);
+          setFolders([]);
+          setFiles(list as CloudFile[]);
+          setCrumbs([{ id: null, name: "Mon Drive" }]);
+          return;
+        }
+        if (mode === "favorites") {
+          const res = await listFavorites();
+          setCurrentTag(null);
+          setFolders(res.folders as CloudFolder[]);
+          setFiles(res.files as CloudFile[]);
+          setCrumbs([{ id: null, name: "Mon Drive" }]);
+          return;
+        }
         if (tagId) {
           const res = await listFilesByTag(tagId);
           setCurrentTag(res.tag as TagRef);
@@ -179,7 +209,7 @@ export default function DriveView() {
         setLoading(false);
       }
     },
-    [folderId, tagId]
+    [mode, folderId, tagId]
   );
 
   useEffect(() => {
@@ -203,7 +233,7 @@ export default function DriveView() {
   useEffect(loadTags, [loadTags]);
 
   // Jauge d'espace sous Mon Drive sur tablette et téléphone (la barre latérale l'affiche sur grand écran).
-  const atRoot = !folderId && !tagMode;
+  const atRoot = mode === "drive" && !folderId && !tagMode;
   useEffect(() => {
     if (!atRoot || window.matchMedia("(min-width: 1024px)").matches) return;
     getStorageUsage()
@@ -305,10 +335,10 @@ export default function DriveView() {
   const uploads = useUploads(
     useCallback(
       (uploadedTo: string | null) => {
-        if (!tagMode && (uploadedTo ?? null) === (folderId ?? null)) void load(true);
+        if (!collectionMode && (uploadedTo ?? null) === (folderId ?? null)) void load(true);
         notifyCloudChanged();
       },
-      [folderId, tagMode, load]
+      [folderId, collectionMode, load]
     )
   );
 
@@ -329,14 +359,16 @@ export default function DriveView() {
   // --- Tri et filtre
   const collator = useMemo(() => new Intl.Collator("fr", { numeric: true, sensitivity: "base" }), []);
   const sortedFolders = useMemo(() => [...folders].sort((a, b) => collator.compare(a.name, b.name)), [folders, collator]);
+  const effectiveSort: SortBy = collection === "recents" ? "date" : sortBy;
   const visibleFiles = useMemo(() => {
     const list = files.filter((f) => matchesType(f, typeFilter));
     return list.sort((a, b) => {
-      if (sortBy === "size") return b.size - a.size;
-      if (sortBy === "type") return collator.compare(fileKind(a).label, fileKind(b).label) || collator.compare(a.name, b.name);
+      if (effectiveSort === "date") return (changedAt(b) ?? "").localeCompare(changedAt(a) ?? "") || collator.compare(a.name, b.name);
+      if (effectiveSort === "size") return b.size - a.size;
+      if (effectiveSort === "type") return collator.compare(fileKind(a).label, fileKind(b).label) || collator.compare(a.name, b.name);
       return collator.compare(a.name, b.name);
     });
-  }, [files, typeFilter, sortBy, collator]);
+  }, [files, typeFilter, effectiveSort, collator]);
 
   // --- Sélection
   const toggle = (key: Key) =>
@@ -417,6 +449,26 @@ export default function DriveView() {
       setColorOpen(false);
     }
   }, [selectionActive]);
+
+  // --- Favoris
+  const isFavoriteKey = (key: Key) => (key.startsWith("f:") ? findFile(key.slice(2))?.is_favorite : findFolder(key.slice(2))?.is_favorite) ?? false;
+  const toggleFavorite = async (keys: Key[], value: boolean) => {
+    const fIds = idsOf(keys, "f");
+    const dIds = idsOf(keys, "d");
+    try {
+      await setFavorite(fIds, dIds, value);
+      const patchFiles = (list: CloudFile[]) =>
+        list.map((f) => (fIds.includes(f.id) ? { ...f, is_favorite: value } : f)).filter((f) => value || collection !== "favorites" || !fIds.includes(f.id));
+      const patchFolders = (list: CloudFolder[]) =>
+        list.map((d) => (dIds.includes(d.id) ? { ...d, is_favorite: value } : d)).filter((d) => value || collection !== "favorites" || !dIds.includes(d.id));
+      setFiles(patchFiles);
+      setFolders(patchFolders);
+      setResults((r) => (r ? { files: patchFiles(r.files), folders: patchFolders(r.folders) } : r));
+      if (keys.length > 1) setNotice(value ? `${plural(keys.length, "élément")} ajoutés aux favoris` : `${plural(keys.length, "élément")} retirés des favoris`);
+    } catch (e: any) {
+      setError(e?.message ?? "Impossible de modifier les favoris.");
+    }
+  };
 
   // --- Actions
   const download = async (ids: string[]) => {
@@ -532,12 +584,22 @@ export default function DriveView() {
     { label: "Télécharger", icon: Download, onSelect: () => download([f.id]) },
     ...(inSearch ? [{ label: "Ouvrir l'emplacement", icon: FolderOpen, onSelect: () => openFolder(f.folder_id ?? null) }] : []),
     { label: "Partager…", icon: Link2, onSelect: () => setShareId(f.id) },
+    {
+      label: f.is_favorite ? "Retirer des favoris" : "Ajouter aux favoris",
+      icon: Star,
+      onSelect: () => toggleFavorite([fileKey(f.id)], !f.is_favorite),
+    },
     { label: "Déplacer…", icon: FolderInput, onSelect: () => setMoveKeys([fileKey(f.id)]) },
     { label: "Renommer", icon: Pencil, onSelect: () => setPrompt({ kind: "rename-file", id: f.id, name: f.name }) },
     { label: "Mettre à la corbeille", icon: Trash2, onSelect: () => setConfirmTrash([fileKey(f.id)]), danger: true },
   ];
   const folderActions = (f: CloudFolder): MenuAction[] => [
     { label: "Ouvrir", icon: FolderOpen, onSelect: () => openFolder(f.id) },
+    {
+      label: f.is_favorite ? "Retirer des favoris" : "Ajouter aux favoris",
+      icon: Star,
+      onSelect: () => toggleFavorite([folderKey(f.id)], !f.is_favorite),
+    },
     { label: "Déplacer…", icon: FolderInput, onSelect: () => setMoveKeys([folderKey(f.id)]) },
     { label: "Renommer", icon: Pencil, onSelect: () => setPrompt({ kind: "rename-folder", id: f.id, name: f.name }) },
     { label: "Mettre à la corbeille", icon: Trash2, onSelect: () => setConfirmTrash([folderKey(f.id)]), danger: true },
@@ -565,6 +627,7 @@ export default function DriveView() {
     return <Icon size={size === "card" ? 38 : 20} aria-hidden style={{ color: kind.ink }} />;
   };
 
+  const favStar = (size = 12) => <Star size={size} aria-label="Favori" fill="currentColor" className="shrink-0 text-[#f2c14e]" />;
   const tagDots = (f: CloudFile) =>
     f.tags?.length ? (
       <span className="flex shrink-0 items-center gap-1" title={f.tags.map((t) => t.name).join(", ")}>
@@ -616,6 +679,7 @@ export default function DriveView() {
           <span className="truncate text-[15px] font-semibold text-budget-strong" title={f.name}>
             {f.name}
           </span>
+          {f.is_favorite && favStar(13)}
         </button>
         <ItemMenu
           label={`Actions pour ${f.name}`}
@@ -650,10 +714,13 @@ export default function DriveView() {
               {f.name}
             </span>
             <span className="flex items-center justify-between gap-2 text-xs text-budget-muted">
-              <span className="truncate">
-                {kind.label} · {formatSize(f.size)}
+              <span className="truncate" title={collection === "recents" ? formatDateTime(changedAt(f)) : undefined}>
+                {collection === "recents" ? formatRelative(changedAt(f)) : kind.label} · {formatSize(f.size)}
               </span>
-              {tagDots(f)}
+              <span className="flex shrink-0 items-center gap-1.5">
+                {f.is_favorite && favStar()}
+                {tagDots(f)}
+              </span>
             </span>
           </span>
         </button>
@@ -686,6 +753,7 @@ export default function DriveView() {
             <th scope="col" className={`${th} text-left`}>Nom</th>
             <th scope="col" className={`${th} hidden w-48 text-left md:table-cell`}>Étiquettes</th>
             <th scope="col" className={`${th} w-32 text-left`}>Type</th>
+            <th scope="col" className={`${th} hidden w-36 text-left lg:table-cell`}>Modifié</th>
             <th scope="col" className={`${th} w-28 text-right`}>Taille</th>
             <th scope="col" className={`${th} w-14`}>
               <span className="sr-only">Actions</span>
@@ -709,10 +777,12 @@ export default function DriveView() {
                   <button type="button" onClick={() => openFolder(f.id)} className="flex min-h-11 w-full min-w-0 items-center gap-3 text-left text-budget-strong">
                     <FolderClosed size={20} aria-hidden className="shrink-0" style={{ color }} fill={color} />
                     <span className="truncate">{f.name}</span>
+                    {f.is_favorite && favStar()}
                   </button>
                 </th>
                 <td className={`${td} hidden md:table-cell`} />
                 <td className={`${td} text-budget-muted`}>Dossier</td>
+                <td className={`${td} hidden text-budget-muted lg:table-cell`}>—</td>
                 <td className={`${td} text-right text-budget-muted`}>—</td>
                 <td className={td}>
                   <ItemMenu label={`Actions pour ${f.name}`} actions={folderActions(f)} />
@@ -737,6 +807,7 @@ export default function DriveView() {
                       {thumbFor(f, "row")}
                     </span>
                     <span className="truncate">{f.name}</span>
+                    {f.is_favorite && favStar()}
                   </button>
                 </th>
                 <td className={`${td} hidden md:table-cell`}>
@@ -751,6 +822,9 @@ export default function DriveView() {
                   </span>
                 </td>
                 <td className={`${td} text-budget-muted`}>{kind.label}</td>
+                <td className={`${td} hidden whitespace-nowrap text-budget-muted lg:table-cell`} title={formatDateTime(changedAt(f))}>
+                  {formatRelative(changedAt(f))}
+                </td>
                 <td className={`${td} whitespace-nowrap text-right tabular-nums text-budget-muted`}>{formatSize(f.size)}</td>
                 <td className={td}>
                   <ItemMenu label={`Actions pour ${f.name}`} actions={fileActions(f)} />
@@ -809,6 +883,7 @@ export default function DriveView() {
                         <span className="truncate">
                           {formatLocation(f.folder_path)} · {formatSize(f.size)}
                         </span>
+                        {f.is_favorite && favStar()}
                         {tagDots(f)}
                       </span>
                     </span>
@@ -830,7 +905,7 @@ export default function DriveView() {
       <main
         className="relative min-w-0 flex-1"
         onDragOver={(e) => {
-          if (!tagMode && hasFiles(e) && !isInternalDrag(e)) {
+          if (!collectionMode && hasFiles(e) && !isInternalDrag(e)) {
             e.preventDefault();
             setFileDragOver(true);
           }
@@ -839,7 +914,7 @@ export default function DriveView() {
           if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFileDragOver(false);
         }}
         onDrop={(e) => {
-          if (tagMode || !hasFiles(e) || isInternalDrag(e)) return;
+          if (collectionMode || !hasFiles(e) || isInternalDrag(e)) return;
           e.preventDefault();
           setFileDragOver(false);
           if (e.dataTransfer.files?.length) uploads.add(e.dataTransfer.files, folderId);
@@ -889,7 +964,7 @@ export default function DriveView() {
                 </button>
               ))}
             </div>
-            {!tagMode && (
+            {!collectionMode && (
             <ItemMenu
               label="Nouveau"
               trigger={
@@ -970,7 +1045,13 @@ export default function DriveView() {
                   </div>
                 ) : (
                   <h1 className="truncate font-budget-display text-[30px] font-semibold leading-tight text-budget-strong">
-                    {searchMode ? `Résultats pour « ${query.trim()} »` : currentName}
+                    {searchMode
+                      ? `Résultats pour « ${query.trim()} »`
+                      : collection === "recents"
+                        ? "Récents"
+                        : collection === "favorites"
+                          ? "Favoris"
+                          : currentName}
                   </h1>
                 )}
                 <p className="text-[13px] text-budget-muted" aria-live="polite">
@@ -982,12 +1063,20 @@ export default function DriveView() {
                         : ""
                     : loading
                       ? "Chargement…"
+                      : collection === "recents"
+                        ? files.length
+                          ? `${plural(files.length, "fichier")} ajouté${files.length > 1 ? "s" : ""} ou modifié${files.length > 1 ? "s" : ""} récemment`
+                          : "Rien de récent"
+                      : collection === "favorites"
+                        ? isEmpty
+                          ? "Aucun favori"
+                          : [folders.length && plural(folders.length, "dossier"), files.length && plural(files.length, "fichier")].filter(Boolean).join(" · ")
                       : tagMode
                         ? `${plural(files.length, "fichier")} dans tout le Cloud`
                       : isEmpty
                         ? "Dossier vide"
                         : [folders.length && plural(folders.length, "dossier"), files.length && plural(files.length, "fichier")].filter(Boolean).join(" · ")}
-                  {!searchMode && !tagMode && <span className="hidden lg:inline"> · glisse des fichiers ici pour les importer</span>}
+                  {!searchMode && !collectionMode && <span className="hidden lg:inline"> · glisse des fichiers ici pour les importer</span>}
                 </p>
               </div>
               <div role="group" aria-label="Filtrer par type" className="flex flex-wrap gap-1.5">
@@ -1029,6 +1118,24 @@ export default function DriveView() {
             searchView ?? <p className="text-sm text-budget-muted">Recherche…</p>
           ) : loading ? (
             <p className="text-sm text-budget-muted">Chargement…</p>
+          ) : collection === "recents" && !files.length ? (
+            <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-budget-line-strong px-6 py-14 text-center">
+              <span className="flex h-12 w-12 items-center justify-center rounded-full bg-budget-chip text-budget-accent">
+                <Clock size={22} aria-hidden />
+              </span>
+              <p className="font-budget-display text-lg font-semibold text-budget-strong">Rien de récent</p>
+              <p className="max-w-sm text-sm text-budget-muted">Les fichiers que tu importes, renommes ou déplaces apparaîtront ici.</p>
+            </div>
+          ) : collection === "favorites" && isEmpty ? (
+            <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-budget-line-strong px-6 py-14 text-center">
+              <span className="flex h-12 w-12 items-center justify-center rounded-full bg-budget-chip text-[#f2c14e]">
+                <Star size={22} aria-hidden />
+              </span>
+              <p className="font-budget-display text-lg font-semibold text-budget-strong">Aucun favori</p>
+              <p className="max-w-sm text-sm text-budget-muted">
+                Ajoute un fichier ou un dossier aux favoris depuis son menu « ⋯ » ou le panneau de détails.
+              </p>
+            </div>
           ) : tagMode && !files.length ? (
             <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-budget-line-strong px-6 py-14 text-center">
               <span className="flex h-12 w-12 items-center justify-center rounded-full bg-budget-chip text-budget-accent">
@@ -1067,6 +1174,18 @@ export default function DriveView() {
                   <div className="grid grid-cols-[repeat(auto-fill,minmax(250px,1fr))] gap-3">{sortedFolders.map(folderTile)}</div>
                 </section>
               )}
+              {collection === "recents" ? (
+                RECENCY_GROUPS.map((group) => {
+                  const items = visibleFiles.filter((f) => recencyGroup(changedAt(f)) === group);
+                  if (!items.length) return null;
+                  return (
+                    <section key={group} aria-label={group} className="flex flex-col gap-3">
+                      <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-budget-faint">{group}</h2>
+                      <div className="grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-3.5">{items.map(fileTile)}</div>
+                    </section>
+                  );
+                })
+              ) : (
               <section aria-label="Fichiers" className="flex flex-col gap-3">
                 <div className="flex items-center justify-between gap-3">
                   <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-budget-faint">Fichiers</h2>
@@ -1078,6 +1197,7 @@ export default function DriveView() {
                       className="h-9 rounded-lg border border-budget-field-line bg-budget-field px-2 text-[13px] text-budget-strong"
                     >
                       <option value="name">nom</option>
+                      <option value="date">date</option>
                       <option value="size">taille</option>
                       <option value="type">type</option>
                     </select>
@@ -1087,10 +1207,11 @@ export default function DriveView() {
                   <div className="grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-3.5">{visibleFiles.map(fileTile)}</div>
                 ) : (
                   <p className="rounded-2xl border border-dashed border-budget-line-strong px-4 py-8 text-center text-sm text-budget-muted">
-                    {files.length ? "Aucun fichier de ce type dans ce dossier." : "Pas encore de fichier dans ce dossier."}
+                    {files.length ? "Aucun fichier de ce type ici." : "Pas encore de fichier dans ce dossier."}
                   </p>
                 )}
               </section>
+              )}
             </>
           )}
 
@@ -1118,6 +1239,7 @@ export default function DriveView() {
           onToggleTag={(tag, add) => toggleTag([detailsFile.id], tag, add)}
           onCreateTag={(name) => createTagFor([detailsFile.id], name)}
           shareLink={shareLinks[detailsFile.id] ?? null}
+          onToggleFavorite={() => toggleFavorite([fileKey(detailsFile.id)], !detailsFile.is_favorite)}
           onShare={() => setShareId(detailsFile.id)}
           onClose={() => setDetailsId(null)}
           onDownload={() => download([detailsFile.id])}
@@ -1164,6 +1286,15 @@ export default function DriveView() {
               )}
             </div>
           )}
+          {(() => {
+            const allFav = selected.length > 0 && selected.every(isFavoriteKey);
+            return (
+              <button type="button" onClick={() => toggleFavorite(selected, !allFav)} className={barButton}>
+                <Star size={17} aria-hidden fill={allFav ? "currentColor" : "none"} className={allFav ? "text-[#f2c14e]" : undefined} />
+                <span className="sr-only sm:not-sr-only">{allFav ? "Retirer des favoris" : "Favori"}</span>
+              </button>
+            );
+          })()}
           {tagMode && currentTag && selectedFolderIds.length === 0 && (
             <button
               type="button"
