@@ -107,6 +107,12 @@ export const OTHER_SITE = "autre";
 export const siteById = (id: string | null | undefined) => SITES.find((s) => s.id === id) ?? null;
 
 /** Reconnaît le site d'une adresse (null si l'adresse n'est pas valide). */
+/** Premier lien http(s) d'un texte partagé (« Regarde cette annonce https://… »), ou le texte lui-même. */
+export function extractUrl(raw: string): string {
+  const m = raw.match(/https?:\/\/[^\s<>"']+/i);
+  return (m ? m[0] : raw).trim().replace(/[).,;!?»]+$/, "");
+}
+
 export function detectSite(rawUrl: string): { site: string; host: string } | null {
   let host: string;
   try {

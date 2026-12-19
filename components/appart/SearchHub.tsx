@@ -12,7 +12,7 @@ import ListingDialog, { type ListingDialogMode } from "@/components/appart/Listi
 import SearchDialog, { type SearchDialogMode } from "@/components/appart/SearchDialog";
 import { formatRelative } from "@/lib/cloud/dates";
 import { criteriaChips, isToday } from "@/lib/appart/format";
-import { OTHER_SITE, SITES, detectSite, type SiteDef } from "@/lib/appart/sites";
+import { OTHER_SITE, SITES, detectSite, extractUrl, type SiteDef } from "@/lib/appart/sites";
 import { EMPTY_CRITERIA, type Criteria, type SavedSearch, type SiteState } from "@/lib/appart/types";
 
 type Row = { key: string; label: string; origin: string; url: string; search?: SavedSearch };
@@ -54,7 +54,7 @@ export default function SearchHub() {
 
   // /appart?ajouter=<lien> ouvre directement l'ajout (pratique depuis le bouton Partager du téléphone).
   useEffect(() => {
-    const shared = params.get("ajouter");
+    const shared = extractUrl(params.get("ajouter") ?? "");
     if (shared && detectSite(shared)) {
       setListingMode({ kind: "add", url: shared });
       router.replace("/appart");
@@ -90,7 +90,7 @@ export default function SearchHub() {
 
   const submitPaste = (e: { preventDefault: () => void }) => {
     e.preventDefault();
-    const url = paste.trim();
+    const url = extractUrl(paste);
     if (!detectSite(url)) return setPasteError("Colle l'adresse complète de l'annonce (elle commence par https://).");
     setPasteError(null);
     setListingMode({ kind: "add", url });

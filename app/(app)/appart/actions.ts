@@ -4,26 +4,43 @@ import { revalidatePath } from "next/cache";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { parseListingHtml } from "@/lib/appart/parse";
 import { detectSite } from "@/lib/appart/sites";
+import { dvfPlace, marketFor, resolveCommune } from "@/lib/appart/dvf";
 import {
   EMPTY_CRITERIA,
   STATUSES,
   type City,
   type Criteria,
+  type CheckState,
   type Listing,
   type ListingInput,
   type ListingPreview,
   type ListingStatus,
+  type MarketStats,
   type SavedSearch,
   type SiteState,
 } from "@/lib/appart/types";
 
-const LISTING_COLS =
-  "id,url,extra_urls,site,title,image_url,price,surface,rooms,city,postcode,floor,dpe,status,visit_at,note,created_at,updated_at";
+// « * » plutôt qu'une liste : les colonnes de vérification (lot 2) n'existent qu'une fois supabase/appart-lot2.sql exécuté.
+const LISTING_COLS = "*";
+
+function toListing(row: any): Listing {
+  return {
+    ...row,
+    extra_urls: row.extra_urls ?? [],
+    surface: row.surface === null || row.surface === undefined ? null : Number(row.surface),
+    check_state: row.check_state ?? null,
+    checked_at: row.checked_at ?? null,
+    checked_price: row.checked_price ?? null,
+  } as Listing;
+}
 
 /** Traduit une erreur Supabase ; une table absente veut dire que le script SQL n'a pas encore été exécuté. */
 function dbError(error: { message: string; code?: string }) {
   if (error.code === "42P01" || error.code === "PGRST205" || /relation .* does not exist|could not find the table/i.test(error.message)) {
     return new Error("La base n'est pas prête pour Appart : exécute le script supabase/appart.sql dans Supabase (SQL Editor).");
+  }
+  if (error.code === "42703" || error.code === "PGRST204" || /column .*(check_state|checked_at|checked_price)/i.test(error.message)) {
+    return new Error("La vérification des annonces demande une petite mise à jour de la base : exécute supabase/appart-lot2.sql dans Supabase (SQL Editor).");
   }
   return new Error(error.message);
 }
@@ -216,13 +233,13 @@ function isPublicHost(u: URL) {
   return h.includes(".");
 }
 
-/** Lit la page (adresses publiques seulement, 3 redirections, 7 s, 1,5 Mo au plus). */
-async function fetchPage(rawUrl: string): Promise<{ status: number; html?: string; finalUrl: string }> {
+/** Lit la page (adresses publiques seulement, 3 redirections, 7 s par défaut, 1,5 Mo au plus). */
+async function fetchPage(rawUrl: string, timeoutMs = 7000): Promise<{ status: number; html?: string; finalUrl: string }> {
   let current = new URL(rawUrl);
   for (let hop = 0; hop < 4; hop++) {
     if (!isPublicHost(current)) throw new Error("Adresse non autorisée.");
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 7000);
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
       const res = await fetch(current, {
         redirect: "manual",
@@ -293,7 +310,7 @@ export async function listListings(): Promise<Listing[]> {
   const { supabase } = await session();
   const { data, error } = await supabase.from("appart_listings").select(LISTING_COLS).order("created_at", { ascending: false });
   if (error) throw dbError(error);
-  return (data || []) as Listing[];
+  return (data || []).map(toListing);
 }
 
 /** Même lien déjà gardé, ou bien très ressemblant (même ville, prix à 1 % près, surface à 1 m² près). */
@@ -316,7 +333,7 @@ export async function findDuplicate(input: {
       supabase.from("appart_listings").select(LISTING_COLS).contains("extra_urls", [url]).limit(2),
     ]);
     const hit = [...(byUrl.data || []), ...(byExtra.data || [])].find((l: Listing) => l.id !== input.excludeId);
-    if (hit) return { kind: "same-url", listing: hit as Listing };
+    if (hit) return { kind: "same-url", listing: toListing(hit) };
   }
   const price = int(input.price);
   const surface = dec(input.surface);
@@ -336,7 +353,7 @@ export async function findDuplicate(input: {
       l.id !== input.excludeId &&
       ((input.postcode && l.postcode === input.postcode) || (input.city && norm(l.city) === norm(input.city)))
   );
-  return hit ? { kind: "similar", listing: hit as Listing } : null;
+  return hit ? { kind: "similar", listing: toListing(hit) } : null;
 }
 
 export async function addListing(input: ListingInput): Promise<Listing> {
@@ -352,7 +369,7 @@ export async function addListing(input: ListingInput): Promise<Listing> {
     throw dbError(error);
   }
   revalidatePath("/appart/annonces");
-  return data as Listing;
+  return toListing(data);
 }
 
 export async function updateListing(id: string, input: ListingInput): Promise<Listing> {
@@ -369,7 +386,7 @@ export async function updateListing(id: string, input: ListingInput): Promise<Li
     throw dbError(error);
   }
   revalidatePath("/appart/annonces");
-  return data as Listing;
+  return toListing(data);
 }
 
 export async function setListingStatus(id: string, status: ListingStatus) {
@@ -394,7 +411,7 @@ export async function mergeListingUrl(id: string, rawUrl: string): Promise<Listi
   const { data, error } = await supabase.from("appart_listings").update({ extra_urls: extra }).match({ id, user_id: userId }).select(LISTING_COLS).single();
   if (error) throw dbError(error);
   revalidatePath("/appart/annonces");
-  return data as Listing;
+  return toListing(data);
 }
 
 export async function deleteListing(id: string) {
@@ -403,4 +420,83 @@ export async function deleteListing(id: string) {
   if (error) throw dbError(error);
   revalidatePath("/appart/annonces");
   return { id };
+}
+
+// --- Vérification des liens (lot 2)
+
+/** Le plus long identifiant chiffré de l'adresse (ex. 2890011 dans /ad/ventes_immobilieres/2890011). */
+const listingId = (url: string) => (url.match(/\d{6,}/g) ?? []).sort((a, b) => b.length - a.length)[0] ?? null;
+const GONE_TITLE = /introuvable|n['’]existe plus|plus disponible|n['’]est plus en ligne|a été (retirée|supprimée)|expirée|page non trouvée|erreur 404|not found/i;
+
+async function checkUrl(url: string): Promise<{ state: CheckState; price: number | null }> {
+  try {
+    const page = await fetchPage(url, 5000);
+    if (page.status === 404 || page.status === 410) return { state: "gone", price: null };
+    if (page.status === 401 || page.status === 403 || page.status === 429) return { state: "blocked", price: null };
+    if (!page.html) return { state: page.status >= 400 ? "error" : "ok", price: null };
+    // Redirigée vers une page de recherche ou l'accueil : l'annonce n'existe plus.
+    const id = listingId(url);
+    const final = new URL(page.finalUrl);
+    if (id ? !page.finalUrl.includes(id) : final.pathname === "/" || /recherche|search|liste?s?\b/i.test(final.pathname)) return { state: "gone", price: null };
+    const head = `${page.html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? ""} ${page.html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1] ?? ""}`;
+    if (GONE_TITLE.test(head.replace(/<[^>]+>/g, " "))) return { state: "gone", price: null };
+    return { state: "ok", price: parseListingHtml(page.html, page.finalUrl).price ?? null };
+  } catch {
+    return { state: "error", price: null };
+  }
+}
+
+/** Vérifie que l'annonce (et ses autres liens) est toujours en ligne, et relève le prix affiché quand c'est possible. */
+export async function checkListing(id: string): Promise<Listing> {
+  const { supabase, userId } = await session();
+  const { data: row, error: readErr } = await supabase.from("appart_listings").select(LISTING_COLS).match({ id, user_id: userId }).maybeSingle();
+  if (readErr) throw dbError(readErr);
+  if (!row) throw new Error("Annonce introuvable.");
+  const urls = [row.url as string, ...((row.extra_urls as string[] | null) ?? [])].slice(0, 3);
+  const results = await Promise.all(urls.map(checkUrl));
+  const has = (st: CheckState) => results.some((r) => r.state === st);
+  const state: CheckState = has("ok") ? "ok" : results.every((r) => r.state === "gone") ? "gone" : has("blocked") ? "blocked" : has("gone") ? "gone" : "error";
+  const price = results.find((r) => r.state === "ok" && r.price)?.price ?? null;
+  const { data, error } = await supabase
+    .from("appart_listings")
+    .update({ check_state: state, checked_at: new Date().toISOString(), checked_price: price })
+    .match({ id, user_id: userId })
+    .select(LISTING_COLS)
+    .single();
+  if (error) throw dbError(error);
+  return toListing(data);
+}
+
+/** Reprend le prix relevé lors de la dernière vérification. */
+export async function acceptCheckedPrice(id: string): Promise<Listing> {
+  const { supabase, userId } = await session();
+  const { data: row, error: readErr } = await supabase.from("appart_listings").select(LISTING_COLS).match({ id, user_id: userId }).maybeSingle();
+  if (readErr) throw dbError(readErr);
+  if (!row?.checked_price) throw new Error("Aucun nouveau prix relevé pour cette annonce.");
+  const { data, error } = await supabase.from("appart_listings").update({ price: row.checked_price }).match({ id, user_id: userId }).select(LISTING_COLS).single();
+  if (error) throw dbError(error);
+  revalidatePath("/appart/annonces");
+  return toListing(data);
+}
+
+// --- Prix du marché (ventes réelles DVF)
+
+/** Statistiques de ventes pour une ville des critères (insee connu) ou d'une annonce (code postal / nom). */
+export async function getPlaceMarket(place: { name?: string | null; postcode?: string | null; insee?: string | null }): Promise<{ stats: MarketStats | null; error?: string }> {
+  await session();
+  const postcode = text(place.postcode, 5);
+  const name = text(place.name, 120);
+  try {
+    let target = dvfPlace(text(place.insee, 5), postcode, name);
+    if (!target) {
+      const commune = await resolveCommune(postcode, name);
+      if (!commune) return { stats: null, error: "Commune introuvable : vérifie la ville et le code postal." };
+      target = dvfPlace(commune.insee, postcode, commune.name);
+    }
+    if (!target) return { stats: null, error: "Commune introuvable." };
+    return { stats: await marketFor(target.code, target.name) };
+  } catch (e: any) {
+    const reason = e?.name === "TimeoutError" || e?.name === "AbortError" ? "Le service des ventes immobilières n'a pas répondu à temps." : e?.message;
+    return { stats: null, error: `${reason || "Ventes indisponibles pour le moment."} Réessaie plus tard.` };
+  }
 }

@@ -275,7 +275,7 @@ function CityPicker({ cities, onChange }: { cities: City[]; onChange: (cities: C
         )}
       </div>
       <p aria-live="polite" className="text-xs text-budget-muted">
-        {status ?? "Plusieurs villes possibles : le lien Leboncoin les cherche toutes en même temps."}
+        {status ?? "Plusieurs villes possibles : le lien Leboncoin les cherche toutes en même temps. Pour Paris, Lyon ou Marseille, tape le code postal de l'arrondissement (ex. 75015)."}
       </p>
     </div>
   );
