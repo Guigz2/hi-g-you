@@ -2,11 +2,11 @@
 
 import { Suspense, useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
-import { Cloud, FolderClosed, Trash2 } from "lucide-react";
+import { Clock, Cloud, FolderClosed, Star, Trash2 } from "lucide-react";
 import AppSidebar, { type SidebarSection } from "@/components/nav/AppSidebar";
 import StorageGauge from "@/components/cloud/StorageGauge";
-import { getStorageUsage, listTagsWithCounts } from "@/app/(app)/cloud/actions";
-import { useCloudChanged } from "@/lib/cloud/events";
+import { getStorageUsage, listTagsWithCounts, purgeExpiredTrash } from "@/app/(app)/cloud/actions";
+import { notifyCloudChanged, useCloudChanged } from "@/lib/cloud/events";
 import { tagHex, type TagWithCount } from "@/lib/cloud/tags";
 import type { StorageUsage } from "@/lib/cloud/storage";
 
@@ -27,6 +27,15 @@ export default function CloudSidebar() {
   useEffect(load, [load]);
   useCloudChanged(load);
 
+  // Efface ce qui est dans la corbeille depuis plus de 30 jours, une fois par visite du Cloud.
+  useEffect(() => {
+    purgeExpiredTrash()
+      .then((r) => {
+        if (r.purgedFiles || r.purgedFolders) notifyCloudChanged();
+      })
+      .catch(() => {});
+  }, []);
+
   return (
     <Suspense fallback={<SidebarView tags={tags} usage={usage} tagParam={null} />}>
       <SidebarWithParams tags={tags} usage={usage} />
@@ -44,6 +53,8 @@ function SidebarView({ tags, usage, tagParam }: { tags: TagWithCount[]; usage: S
     {
       items: [
         { href: "/cloud", label: "Mon Drive", icon: FolderClosed, exact: true, ...(tagParam ? { active: false } : {}) },
+        { href: "/cloud/recents", label: "Récents", icon: Clock },
+        { href: "/cloud/favoris", label: "Favoris", icon: Star },
         { href: "/cloud/corbeille", label: "Corbeille", icon: Trash2 },
       ],
     },

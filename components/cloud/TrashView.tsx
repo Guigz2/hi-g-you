@@ -2,7 +2,8 @@
 
 import { useEffect, useState } from "react";
 import { FolderClosed, RotateCcw, Trash2 } from "lucide-react";
-import { listTrash, purgeTrash, restoreFile, restoreFolder } from "@/app/(app)/cloud/actions";
+import { listTrash, purgeExpiredTrash, purgeTrash, restoreFile, restoreFolder } from "@/app/(app)/cloud/actions";
+import { TRASH_RETENTION_DAYS, formatRelative, trashDaysLeft } from "@/lib/cloud/dates";
 import { DEFAULT_FOLDER_COLOR, fileKind, formatLocation, formatSize, type CloudFile, type CloudFolder } from "@/lib/cloud/files";
 import { errorBoxClass, secondaryButtonClass } from "@/components/budget/ui";
 import { ConfirmDialog, dangerButtonClass } from "@/components/cloud/Dialog";
@@ -34,8 +35,20 @@ export default function TrashView() {
   };
 
   useEffect(() => {
-    void load();
+    // Efface d'abord ce qui a dépassé 30 jours, puis affiche le reste.
+    purgeExpiredTrash()
+      .catch(() => null)
+      .then((r) => {
+        if (r && (r.purgedFiles || r.purgedFolders)) notifyCloudChanged();
+        return load();
+      });
   }, []);
+
+  const expiry = (trashedAt: string | null | undefined) => {
+    if (!trashedAt) return "";
+    const left = trashDaysLeft(trashedAt);
+    return `Supprimé ${formatRelative(trashedAt)} · ${left <= 1 ? "effacé définitivement sous 24 h" : `effacé définitivement dans ${left} jours`}`;
+  };
 
   // Un dossier restauré ramène son contenu : on n'affiche que les éléments « racines » de la corbeille.
   const trashedFolderIds = new Set(folders.map((f) => f.id));
@@ -58,12 +71,13 @@ export default function TrashView() {
     }
   };
 
-  const row = (key: string, icon: React.ReactNode, name: string, meta: string, onRestore: () => void, id: string) => (
+  const row = (key: string, icon: React.ReactNode, name: string, meta: string, onRestore: () => void, id: string, note = "") => (
     <li key={key} className="flex items-center gap-3 border-b border-budget-line py-2 pl-4 pr-2 last:border-b-0">
       <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-budget-chip">{icon}</span>
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="truncate font-medium text-budget-strong">{name}</span>
         <span className="truncate text-xs text-budget-muted">{meta}</span>
+        {note && <span className="truncate text-xs text-budget-faint">{note}</span>}
       </span>
       <button type="button" onClick={onRestore} disabled={busyId === id} className={secondaryButtonClass}>
         <RotateCcw size={16} aria-hidden />
@@ -79,7 +93,11 @@ export default function TrashView() {
         <div className="flex flex-col gap-1">
           <h1 className="font-budget-display text-[30px] font-semibold leading-tight text-budget-strong">Corbeille</h1>
           <p className="text-[13px] text-budget-muted">
-            {loading ? "Chargement…" : total ? `${plural(total, "élément")} · restaure-les ou vide la corbeille` : "Rien à restaurer"}
+            {loading
+              ? "Chargement…"
+              : total
+                ? `${plural(total, "élément")} · effacés définitivement ${TRASH_RETENTION_DAYS} jours après leur suppression`
+                : "Rien à restaurer"}
           </p>
         </div>
         <button type="button" onClick={() => setConfirmPurge(true)} disabled={loading || !total} className={dangerButtonClass}>
@@ -117,7 +135,8 @@ export default function TrashView() {
                 f.name,
                 `Dossier · était dans ${formatLocation(f.path.split("/").slice(0, -1).join("/") || "/")}`,
                 () => restore("folder", f.id, f.name),
-                f.id
+                f.id,
+                expiry(f.trashed_at)
               )
             )}
             {looseFiles.map((f) => {
@@ -129,7 +148,8 @@ export default function TrashView() {
                 f.name,
                 `${kind.label} · ${formatSize(f.size)}`,
                 () => restore("file", f.id, f.name),
-                f.id
+                f.id,
+                expiry(f.trashed_at)
               );
             })}
           </ul>
