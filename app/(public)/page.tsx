@@ -28,6 +28,12 @@ export default function Home() {
       href: '/cloud',
     },
     {
+      title: 'Appart App',
+      color: 'from-rose-400 to-pink-600',
+      image: '/icons/homepage/appart-icon.png',
+      href: '/appart',
+    },
+    {
       title: 'Supermarket App',
       color: 'from-green-500 to-emerald-600',
       image: '/icons/homepage/supermarket-icon.png',
