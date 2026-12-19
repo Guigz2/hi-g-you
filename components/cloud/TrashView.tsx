@@ -6,6 +6,7 @@ import { listTrash, purgeTrash, restoreFile, restoreFolder } from "@/app/(app)/c
 import { DEFAULT_FOLDER_COLOR, fileKind, formatLocation, formatSize, type CloudFile, type CloudFolder } from "@/lib/cloud/files";
 import { errorBoxClass, secondaryButtonClass } from "@/components/budget/ui";
 import { ConfirmDialog, dangerButtonClass } from "@/components/cloud/Dialog";
+import { notifyCloudChanged } from "@/lib/cloud/events";
 
 const plural = (n: number, word: string) => `${n} ${word}${n > 1 ? "s" : ""}`;
 
@@ -48,6 +49,7 @@ export default function TrashView() {
     try {
       const res = kind === "file" ? await restoreFile(id) : await restoreFolder(id);
       setNotice(`« ${res.name ?? name} » restauré${kind === "folder" ? " avec son contenu" : ""}`);
+      notifyCloudChanged();
       await load();
     } catch (e: any) {
       setError(e?.message ?? "Restauration impossible.");
@@ -149,6 +151,7 @@ export default function TrashView() {
         onConfirm={async () => {
           const res = await purgeTrash();
           setNotice(`Corbeille vidée : ${plural(res.purgedFiles, "fichier")} et ${plural(res.purgedFolders, "dossier")} supprimés`);
+          notifyCloudChanged();
           await load();
         }}
       />

@@ -11,11 +11,13 @@ import {
   FolderOpen,
   FolderPlus,
   LayoutGrid,
+  Link2,
   List,
   Palette,
   Pencil,
   Plus,
   Search,
+  Tag,
   Trash2,
   Upload,
   X,
@@ -23,11 +25,18 @@ import {
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import { STORAGE_BUCKET } from "@/lib/storage/config";
 import {
+  assignTagToFiles,
   createFolder,
+  createTag,
+  deleteTag,
   getDownloadUrl,
   getFolderBreadcrumb,
+  getStorageUsage,
   listAllFolders,
+  listFilesByTag,
   listFolder,
+  listTags,
+  removeTagFromFiles,
   moveFile,
   moveFolder,
   renameFile,
@@ -36,6 +45,7 @@ import {
   setFolderColor,
   trashMultipleFiles,
   trashMultipleFolders,
+  updateTag,
 } from "@/app/(app)/cloud/actions";
 import {
   DEFAULT_FOLDER_COLOR,
@@ -51,8 +61,14 @@ import {
   type TypeFilter,
 } from "@/lib/cloud/files";
 import { useUploads } from "@/lib/cloud/useUploads";
+import { notifyCloudChanged } from "@/lib/cloud/events";
+import { TAG_COLORS, nextTagColor, sortTags, tagHex, type TagRef } from "@/lib/cloud/tags";
+import type { StorageUsage } from "@/lib/cloud/storage";
 import { errorBoxClass, fieldClass, primaryButtonClass, secondaryButtonClass } from "@/components/budget/ui";
-import { ConfirmDialog, PromptDialog } from "@/components/cloud/Dialog";
+import { ConfirmDialog, Dialog, PromptDialog } from "@/components/cloud/Dialog";
+import TagPicker, { type TagState } from "@/components/cloud/TagPicker";
+import ShareDialog, { type ShareLink } from "@/components/cloud/ShareDialog";
+import StorageGauge from "@/components/cloud/StorageGauge";
 import MoveDialog from "@/components/cloud/MoveDialog";
 import DetailsPanel from "@/components/cloud/DetailsPanel";
 import UploadTray from "@/components/cloud/UploadTray";
@@ -67,7 +83,8 @@ type PromptState =
   | null
   | { kind: "new" }
   | { kind: "rename-file"; id: string; name: string }
-  | { kind: "rename-folder"; id: string; name: string };
+  | { kind: "rename-folder"; id: string; name: string }
+  | { kind: "rename-tag"; id: string; name: string };
 
 const DRAG_MIME = "application/x-hi-g-you-cloud";
 const fileKey = (id: string) => `f:${id}`;
@@ -84,6 +101,9 @@ export default function DriveView() {
   const router = useRouter();
   const params = useSearchParams();
   const folderId = params.get("dossier");
+  /** Vue « fichiers d'une étiquette » (/cloud?tag=…), tous dossiers confondus. */
+  const tagId = folderId ? null : params.get("tag");
+  const tagMode = tagId !== null;
   const supabase = useMemo(() => createSupabaseBrowserClient(), []);
 
   const [folders, setFolders] = useState<CloudFolder[]>([]);
@@ -116,6 +136,16 @@ export default function DriveView() {
   const [dropToken, setDropToken] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
 
+  const [currentTag, setCurrentTag] = useState<TagRef | null>(null);
+  const [allTags, setAllTags] = useState<TagRef[]>([]);
+  const [tagPickerOpen, setTagPickerOpen] = useState(false);
+  const tagPickerRef = useRef<HTMLDivElement>(null);
+  const [tagColorOpen, setTagColorOpen] = useState(false);
+  const [confirmDeleteTag, setConfirmDeleteTag] = useState(false);
+  const [shareLinks, setShareLinks] = useState<Record<string, ShareLink>>({});
+  const [shareId, setShareId] = useState<string | null>(null);
+  const [usage, setUsage] = useState<StorageUsage | null>(null);
+
   const searchMode = results !== null || query.trim() !== "";
   const currentName = crumbs[crumbs.length - 1]?.name ?? "Mon Drive";
   const crumbPath = (index: number) => (index === 0 ? "/" : "/" + crumbs.slice(1, index + 1).map((c) => c.name).join("/"));
@@ -127,20 +157,29 @@ export default function DriveView() {
       if (!quiet) setLoading(true);
       setError(null);
       try {
+        if (tagId) {
+          const res = await listFilesByTag(tagId);
+          setCurrentTag(res.tag as TagRef);
+          setFolders([]);
+          setFiles(res.files as CloudFile[]);
+          setCrumbs([{ id: null, name: "Mon Drive" }]);
+          return;
+        }
         const [data, bc] = await Promise.all([
           listFolder(folderId),
           folderId ? getFolderBreadcrumb(folderId) : Promise.resolve([{ id: null, name: "Mon Drive" }]),
         ]);
+        setCurrentTag(null);
         setFolders(data.folders as CloudFolder[]);
         setFiles(data.files as CloudFile[]);
         setCrumbs(bc.length ? bc : [{ id: null, name: "Mon Drive" }]);
       } catch (e: any) {
-        setError(e?.message ?? "Impossible de charger le dossier.");
+        setError(e?.message ?? (tagId ? "Impossible de charger cette étiquette." : "Impossible de charger le dossier."));
       } finally {
         setLoading(false);
       }
     },
-    [folderId]
+    [folderId, tagId]
   );
 
   useEffect(() => {
@@ -153,7 +192,24 @@ export default function DriveView() {
     allFoldersCache.current = null;
     setSearchNonce((n) => n + 1);
     void load(true);
+    notifyCloudChanged();
   }, [load]);
+
+  const loadTags = useCallback(() => {
+    listTags()
+      .then((t) => setAllTags(sortTags(t as TagRef[])))
+      .catch(() => {});
+  }, []);
+  useEffect(loadTags, [loadTags]);
+
+  // Jauge d'espace sous Mon Drive sur tablette et téléphone (la barre latérale l'affiche sur grand écran).
+  const atRoot = !folderId && !tagMode;
+  useEffect(() => {
+    if (!atRoot || window.matchMedia("(min-width: 1024px)").matches) return;
+    getStorageUsage()
+      .then(setUsage)
+      .catch(() => {});
+  }, [atRoot, files]);
 
   // --- Préférence grille / liste
   useEffect(() => {
@@ -249,9 +305,10 @@ export default function DriveView() {
   const uploads = useUploads(
     useCallback(
       (uploadedTo: string | null) => {
-        if ((uploadedTo ?? null) === (folderId ?? null)) void load(true);
+        if (!tagMode && (uploadedTo ?? null) === (folderId ?? null)) void load(true);
+        notifyCloudChanged();
       },
-      [folderId, load]
+      [folderId, tagMode, load]
     )
   );
 
@@ -293,6 +350,73 @@ export default function DriveView() {
   const selectedFileIds = idsOf(selected, "f");
   const selectedFolderIds = idsOf(selected, "d");
   const selectionActive = selection.size > 0;
+
+  // --- Étiquettes
+  const patchFileTags = (ids: string[], fn: (tags: TagRef[]) => TagRef[]) => {
+    const apply = (list: CloudFile[]) => list.map((f) => (ids.includes(f.id) ? { ...f, tags: fn(f.tags ?? []) } : f));
+    setFiles(apply);
+    setResults((r) => (r ? { ...r, files: apply(r.files) } : r));
+  };
+
+  const toggleTag = async (fileIds: string[], tag: TagRef, add: boolean) => {
+    try {
+      if (add) {
+        await assignTagToFiles(fileIds, tag.id);
+        patchFileTags(fileIds, (ts) => (ts.some((t) => t.id === tag.id) ? ts : sortTags([...ts, tag])));
+      } else {
+        await removeTagFromFiles(fileIds, tag.id);
+        patchFileTags(fileIds, (ts) => ts.filter((t) => t.id !== tag.id));
+        if (tagMode && tag.id === tagId) setFiles((prev) => prev.filter((f) => !fileIds.includes(f.id)));
+      }
+      notifyCloudChanged();
+    } catch (e: any) {
+      setError(e?.message ?? "Impossible de modifier les étiquettes.");
+      throw e;
+    }
+  };
+
+  const createTagFor = async (fileIds: string[], name: string) => {
+    const created = await createTag(name, nextTagColor(allTags));
+    const tag: TagRef = { id: created.id, name: created.name, color: created.color };
+    setAllTags((prev) => sortTags([...prev, tag]));
+    if (fileIds.length) await toggleTag(fileIds, tag, true);
+    else notifyCloudChanged();
+  };
+
+  const selectionTagState = (tid: string): TagState => {
+    const list = selectedFileIds.map(findFile).filter(Boolean) as CloudFile[];
+    const n = list.filter((f) => f.tags?.some((t) => t.id === tid)).length;
+    return n === 0 ? "none" : n === list.length ? "all" : "some";
+  };
+
+  const saveCurrentTag = async (name: string, color: string) => {
+    if (!currentTag) return;
+    const updated = await updateTag(currentTag.id, name, color);
+    const tag: TagRef = { id: updated.id, name: updated.name, color: updated.color };
+    setCurrentTag(tag);
+    setAllTags((prev) => sortTags(prev.map((t) => (t.id === tag.id ? tag : t))));
+    patchFileTags(
+      files.map((f) => f.id),
+      (ts) => ts.map((t) => (t.id === tag.id ? tag : t))
+    );
+    notifyCloudChanged();
+  };
+
+  useEffect(() => {
+    if (!tagPickerOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (tagPickerRef.current && !tagPickerRef.current.contains(e.target as Node)) setTagPickerOpen(false);
+    };
+    document.addEventListener("pointerdown", onDown);
+    return () => document.removeEventListener("pointerdown", onDown);
+  }, [tagPickerOpen]);
+
+  useEffect(() => {
+    if (!selectionActive) {
+      setTagPickerOpen(false);
+      setColorOpen(false);
+    }
+  }, [selectionActive]);
 
   // --- Actions
   const download = async (ids: string[]) => {
@@ -407,6 +531,7 @@ export default function DriveView() {
   const fileActions = (f: CloudFile, inSearch = false): MenuAction[] => [
     { label: "Télécharger", icon: Download, onSelect: () => download([f.id]) },
     ...(inSearch ? [{ label: "Ouvrir l'emplacement", icon: FolderOpen, onSelect: () => openFolder(f.folder_id ?? null) }] : []),
+    { label: "Partager…", icon: Link2, onSelect: () => setShareId(f.id) },
     { label: "Déplacer…", icon: FolderInput, onSelect: () => setMoveKeys([fileKey(f.id)]) },
     { label: "Renommer", icon: Pencil, onSelect: () => setPrompt({ kind: "rename-file", id: f.id, name: f.name }) },
     { label: "Mettre à la corbeille", icon: Trash2, onSelect: () => setConfirmTrash([fileKey(f.id)]), danger: true },
@@ -440,8 +565,21 @@ export default function DriveView() {
     return <Icon size={size === "card" ? 38 : 20} aria-hidden style={{ color: kind.ink }} />;
   };
 
+  const tagDots = (f: CloudFile) =>
+    f.tags?.length ? (
+      <span className="flex shrink-0 items-center gap-1" title={f.tags.map((t) => t.name).join(", ")}>
+        {f.tags.slice(0, 3).map((t) => (
+          <span key={t.id} aria-hidden className="h-2 w-2 rounded-full" style={{ backgroundColor: tagHex(t.color) }} />
+        ))}
+        {f.tags.length > 3 && <span className="text-[11px] text-budget-faint">+{f.tags.length - 3}</span>}
+        <span className="sr-only">Étiquettes : {f.tags.map((t) => t.name).join(", ")}</span>
+      </span>
+    ) : null;
+
   // --- Rendu
   const detailsFile = detailsId ? findFile(detailsId) : null;
+  const navList = searchMode ? (results?.files ?? []) : visibleFiles;
+  const navIndex = detailsFile ? navList.findIndex((f) => f.id === detailsFile.id) : -1;
   const detailsLocation = detailsFile
     ? detailsFile.folder_path !== undefined
       ? detailsFile.folder_path
@@ -511,8 +649,11 @@ export default function DriveView() {
             <span className="truncate text-sm font-semibold text-budget-strong" title={f.name}>
               {f.name}
             </span>
-            <span className="text-xs text-budget-muted">
-              {kind.label} · {formatSize(f.size)}
+            <span className="flex items-center justify-between gap-2 text-xs text-budget-muted">
+              <span className="truncate">
+                {kind.label} · {formatSize(f.size)}
+              </span>
+              {tagDots(f)}
             </span>
           </span>
         </button>
@@ -535,7 +676,7 @@ export default function DriveView() {
   const td = "border-b border-budget-line px-3 py-1";
 
   const listView = (
-    <div className="overflow-x-auto rounded-2xl border border-budget-line bg-budget-surface">
+    <div className="relative overflow-x-auto rounded-2xl border border-budget-line bg-budget-surface">
       <table className="w-full min-w-[560px] border-separate border-spacing-0 text-sm">
         <thead className="bg-budget-raised">
           <tr>
@@ -543,6 +684,7 @@ export default function DriveView() {
               <span className="sr-only">Sélection</span>
             </th>
             <th scope="col" className={`${th} text-left`}>Nom</th>
+            <th scope="col" className={`${th} hidden w-48 text-left md:table-cell`}>Étiquettes</th>
             <th scope="col" className={`${th} w-32 text-left`}>Type</th>
             <th scope="col" className={`${th} w-28 text-right`}>Taille</th>
             <th scope="col" className={`${th} w-14`}>
@@ -569,6 +711,7 @@ export default function DriveView() {
                     <span className="truncate">{f.name}</span>
                   </button>
                 </th>
+                <td className={`${td} hidden md:table-cell`} />
                 <td className={`${td} text-budget-muted`}>Dossier</td>
                 <td className={`${td} text-right text-budget-muted`}>—</td>
                 <td className={td}>
@@ -596,6 +739,17 @@ export default function DriveView() {
                     <span className="truncate">{f.name}</span>
                   </button>
                 </th>
+                <td className={`${td} hidden md:table-cell`}>
+                  <span className="flex flex-wrap items-center gap-1">
+                    {(f.tags ?? []).slice(0, 2).map((t) => (
+                      <span key={t.id} className="inline-flex h-6 max-w-[7.5rem] items-center gap-1.5 rounded-full bg-budget-chip px-2 text-xs text-budget-soft">
+                        <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: tagHex(t.color) }} />
+                        <span className="truncate">{t.name}</span>
+                      </span>
+                    ))}
+                    {(f.tags?.length ?? 0) > 2 && <span className="text-xs text-budget-faint">+{(f.tags?.length ?? 0) - 2}</span>}
+                  </span>
+                </td>
                 <td className={`${td} text-budget-muted`}>{kind.label}</td>
                 <td className={`${td} whitespace-nowrap text-right tabular-nums text-budget-muted`}>{formatSize(f.size)}</td>
                 <td className={td}>
@@ -651,8 +805,11 @@ export default function DriveView() {
                     </span>
                     <span className="flex min-w-0 flex-col">
                       <span className="truncate font-medium text-budget-strong">{f.name}</span>
-                      <span className="truncate text-xs text-budget-muted">
-                        {formatLocation(f.folder_path)} · {formatSize(f.size)}
+                      <span className="flex items-center gap-2 text-xs text-budget-muted">
+                        <span className="truncate">
+                          {formatLocation(f.folder_path)} · {formatSize(f.size)}
+                        </span>
+                        {tagDots(f)}
                       </span>
                     </span>
                   </button>
@@ -673,7 +830,7 @@ export default function DriveView() {
       <main
         className="relative min-w-0 flex-1"
         onDragOver={(e) => {
-          if (hasFiles(e) && !isInternalDrag(e)) {
+          if (!tagMode && hasFiles(e) && !isInternalDrag(e)) {
             e.preventDefault();
             setFileDragOver(true);
           }
@@ -682,7 +839,7 @@ export default function DriveView() {
           if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFileDragOver(false);
         }}
         onDrop={(e) => {
-          if (!hasFiles(e) || isInternalDrag(e)) return;
+          if (tagMode || !hasFiles(e) || isInternalDrag(e)) return;
           e.preventDefault();
           setFileDragOver(false);
           if (e.dataTransfer.files?.length) uploads.add(e.dataTransfer.files, folderId);
@@ -732,6 +889,7 @@ export default function DriveView() {
                 </button>
               ))}
             </div>
+            {!tagMode && (
             <ItemMenu
               label="Nouveau"
               trigger={
@@ -747,6 +905,7 @@ export default function DriveView() {
                 { label: "Importer des fichiers", icon: Upload, onSelect: () => fileInput.current?.click() },
               ]}
             />
+            )}
             <input
               ref={fileInput}
               type="file"
@@ -791,9 +950,29 @@ export default function DriveView() {
             )}
             <div className="flex flex-wrap items-end justify-between gap-3">
               <div className="flex min-w-0 flex-col gap-1">
-                <h1 className="truncate font-budget-display text-[30px] font-semibold leading-tight text-budget-strong">
-                  {searchMode ? `Résultats pour « ${query.trim()} »` : currentName}
-                </h1>
+                {tagMode && !searchMode ? (
+                  <div className="flex min-w-0 items-center gap-3">
+                    <span aria-hidden className="h-3.5 w-3.5 shrink-0 rounded-full" style={{ backgroundColor: tagHex(currentTag?.color) }} />
+                    <h1 className="truncate font-budget-display text-[30px] font-semibold leading-tight text-budget-strong">
+                      <span className="sr-only">Étiquette </span>
+                      {currentTag?.name ?? "Étiquette"}
+                    </h1>
+                    {currentTag && (
+                      <ItemMenu
+                        label={`Actions pour l'étiquette ${currentTag.name}`}
+                        actions={[
+                          { label: "Renommer", icon: Pencil, onSelect: () => setPrompt({ kind: "rename-tag", id: currentTag.id, name: currentTag.name }) },
+                          { label: "Changer la couleur", icon: Palette, onSelect: () => setTagColorOpen(true) },
+                          { label: "Supprimer l'étiquette", icon: Trash2, onSelect: () => setConfirmDeleteTag(true), danger: true },
+                        ]}
+                      />
+                    )}
+                  </div>
+                ) : (
+                  <h1 className="truncate font-budget-display text-[30px] font-semibold leading-tight text-budget-strong">
+                    {searchMode ? `Résultats pour « ${query.trim()} »` : currentName}
+                  </h1>
+                )}
                 <p className="text-[13px] text-budget-muted" aria-live="polite">
                   {searchMode
                     ? searching
@@ -803,10 +982,12 @@ export default function DriveView() {
                         : ""
                     : loading
                       ? "Chargement…"
+                      : tagMode
+                        ? `${plural(files.length, "fichier")} dans tout le Cloud`
                       : isEmpty
                         ? "Dossier vide"
                         : [folders.length && plural(folders.length, "dossier"), files.length && plural(files.length, "fichier")].filter(Boolean).join(" · ")}
-                  {!searchMode && <span className="hidden lg:inline"> · glisse des fichiers ici pour les importer</span>}
+                  {!searchMode && !tagMode && <span className="hidden lg:inline"> · glisse des fichiers ici pour les importer</span>}
                 </p>
               </div>
               <div role="group" aria-label="Filtrer par type" className="flex flex-wrap gap-1.5">
@@ -848,6 +1029,16 @@ export default function DriveView() {
             searchView ?? <p className="text-sm text-budget-muted">Recherche…</p>
           ) : loading ? (
             <p className="text-sm text-budget-muted">Chargement…</p>
+          ) : tagMode && !files.length ? (
+            <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-budget-line-strong px-6 py-14 text-center">
+              <span className="flex h-12 w-12 items-center justify-center rounded-full bg-budget-chip text-budget-accent">
+                <Tag size={22} aria-hidden />
+              </span>
+              <p className="font-budget-display text-lg font-semibold text-budget-strong">Aucun fichier avec cette étiquette</p>
+              <p className="max-w-sm text-sm text-budget-muted">
+                Ajoute-la depuis le panneau de détails d'un fichier, ou sélectionne plusieurs fichiers puis « Étiquette ».
+              </p>
+            </div>
           ) : isEmpty ? (
             <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-budget-line-strong px-6 py-14 text-center">
               <span className="flex h-12 w-12 items-center justify-center rounded-full bg-budget-chip text-budget-accent">
@@ -902,6 +1093,8 @@ export default function DriveView() {
               </section>
             </>
           )}
+
+          {atRoot && !searchMode && <StorageGauge usage={usage} className="rounded-2xl border border-budget-line bg-budget-surface p-4 lg:hidden" />}
         </div>
 
         {fileDragOver && (
@@ -916,9 +1109,16 @@ export default function DriveView() {
 
       {detailsFile && (
         <DetailsPanel
-          key={detailsFile.id}
           file={detailsFile}
           locationPath={detailsLocation}
+          position={navIndex >= 0 ? `${navIndex + 1} sur ${navList.length}` : undefined}
+          onPrev={navIndex > 0 ? () => setDetailsId(navList[navIndex - 1].id) : undefined}
+          onNext={navIndex >= 0 && navIndex < navList.length - 1 ? () => setDetailsId(navList[navIndex + 1].id) : undefined}
+          allTags={allTags}
+          onToggleTag={(tag, add) => toggleTag([detailsFile.id], tag, add)}
+          onCreateTag={(name) => createTagFor([detailsFile.id], name)}
+          shareLink={shareLinks[detailsFile.id] ?? null}
+          onShare={() => setShareId(detailsFile.id)}
           onClose={() => setDetailsId(null)}
           onDownload={() => download([detailsFile.id])}
           onMove={() => setMoveKeys([fileKey(detailsFile.id)])}
@@ -945,6 +1145,41 @@ export default function DriveView() {
             <FolderInput size={17} aria-hidden />
             <span className="sr-only sm:not-sr-only">Déplacer</span>
           </button>
+          {selectedFolderIds.length === 0 && (
+            <div ref={tagPickerRef} className="relative">
+              <button type="button" onClick={() => setTagPickerOpen((o) => !o)} aria-expanded={tagPickerOpen} className={barButton}>
+                <Tag size={17} aria-hidden />
+                <span className="sr-only sm:not-sr-only">Étiquette</span>
+              </button>
+              {tagPickerOpen && (
+                <div className="absolute bottom-full left-1/2 mb-2 w-72 max-w-[calc(100vw-2rem)] -translate-x-1/2 rounded-xl border border-budget-line-strong bg-budget-raised p-3 shadow-2xl">
+                  <TagPicker
+                    tags={allTags}
+                    stateOf={selectionTagState}
+                    onToggle={(tag, add) => toggleTag(selectedFileIds, tag, add)}
+                    onCreate={(name) => createTagFor(selectedFileIds, name)}
+                    onDone={() => setTagPickerOpen(false)}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+          {tagMode && currentTag && selectedFolderIds.length === 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                const ids = selectedFileIds;
+                setSelection(new Set());
+                toggleTag(ids, currentTag, false)
+                  .then(() => setNotice(`Étiquette « ${currentTag.name} » retirée de ${plural(ids.length, "fichier")}`))
+                  .catch(() => {});
+              }}
+              className={barButton}
+            >
+              <X size={17} aria-hidden />
+              <span className="sr-only sm:not-sr-only">Retirer l'étiquette</span>
+            </button>
+          )}
           {selectedFileIds.length === 0 && (
             <div className="relative">
               <button type="button" onClick={() => setColorOpen((o) => !o)} aria-expanded={colorOpen} className={barButton}>
@@ -978,15 +1213,7 @@ export default function DriveView() {
             <Trash2 size={17} aria-hidden />
             <span className="sr-only sm:not-sr-only">Corbeille</span>
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              setSelection(new Set());
-              setColorOpen(false);
-            }}
-            aria-label="Tout désélectionner"
-            className={barButton}
-          >
+          <button type="button" onClick={() => setSelection(new Set())} aria-label="Tout désélectionner" className={barButton}>
             <X size={17} aria-hidden />
           </button>
         </div>
@@ -997,12 +1224,16 @@ export default function DriveView() {
       <PromptDialog
         open={prompt !== null}
         onClose={() => setPrompt(null)}
-        title={prompt?.kind === "new" ? "Nouveau dossier" : "Renommer"}
+        title={prompt?.kind === "new" ? "Nouveau dossier" : prompt?.kind === "rename-tag" ? "Renommer l'étiquette" : "Renommer"}
         label={prompt?.kind === "new" ? `Nom du dossier (dans ${currentName})` : "Nouveau nom"}
         initialValue={prompt && prompt.kind !== "new" ? prompt.name : ""}
         confirmLabel={prompt?.kind === "new" ? "Créer" : "Renommer"}
         onConfirm={async (value) => {
           if (!prompt) return;
+          if (prompt.kind === "rename-tag") {
+            await saveCurrentTag(value, currentTag?.color ?? "gray");
+            return;
+          }
           if (prompt.kind === "new") {
             const res = await createFolder(folderId, value);
             setNotice(`Dossier « ${res.name} » créé`);
@@ -1035,6 +1266,58 @@ export default function DriveView() {
         }
         onConfirm={async () => {
           if (confirmTrash) await trash(confirmTrash);
+        }}
+      />
+
+      <Dialog open={tagColorOpen} onClose={() => setTagColorOpen(false)} title="Couleur de l'étiquette" description={currentTag?.name}>
+        <div className="grid grid-cols-4 gap-2 px-5 pb-5">
+          {TAG_COLORS.map((c) => (
+            <button
+              key={c.id}
+              type="button"
+              aria-pressed={currentTag?.color === c.id}
+              onClick={async () => {
+                setTagColorOpen(false);
+                if (currentTag) await saveCurrentTag(currentTag.name, c.id).catch((e) => setError(e?.message ?? "Impossible de changer la couleur."));
+              }}
+              className={`flex min-h-16 flex-col items-center justify-center gap-1.5 rounded-xl border text-xs text-budget-soft hover:bg-budget-hover ${
+                currentTag?.color === c.id ? "border-budget-accent" : "border-budget-line-strong"
+              }`}
+            >
+              <span aria-hidden className="h-5 w-5 rounded-full" style={{ backgroundColor: c.hex }} />
+              {c.label}
+            </button>
+          ))}
+        </div>
+      </Dialog>
+
+      <ConfirmDialog
+        open={confirmDeleteTag}
+        onClose={() => setConfirmDeleteTag(false)}
+        title="Supprimer l'étiquette ?"
+        danger
+        confirmLabel="Supprimer l'étiquette"
+        message={
+          <p>
+            « {currentTag?.name} » sera retirée de {plural(files.length, "fichier")}. Les fichiers eux-mêmes ne sont pas touchés.
+          </p>
+        }
+        onConfirm={async () => {
+          if (!currentTag) return;
+          await deleteTag(currentTag.id);
+          setAllTags((prev) => prev.filter((t) => t.id !== currentTag.id));
+          notifyCloudChanged();
+          router.push("/cloud");
+        }}
+      />
+
+      <ShareDialog
+        open={shareId !== null}
+        onClose={() => setShareId(null)}
+        file={shareId ? findFile(shareId) : null}
+        link={shareId ? shareLinks[shareId] ?? null : null}
+        onCreated={(link) => {
+          if (shareId) setShareLinks((prev) => ({ ...prev, [shareId]: link }));
         }}
       />
 

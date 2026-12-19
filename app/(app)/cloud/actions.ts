@@ -4,6 +4,7 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { revalidatePath } from "next/cache";
 import { randomUUID } from "crypto";
 import { STORAGE_BUCKET } from "@/lib/storage/config";
+import { storageKindOf, type StorageUsage } from "@/lib/cloud/storage";
 
 // Auto rename utility (pattern: "name (n).ext")
 function autoRename(base: string, existing: Set<string>): string {
@@ -95,7 +96,8 @@ export async function listFolder(folderId: string | null) {
     foldersQuery.order("name"),
     filesQuery.order("name"),
   ]);
-  return { folders: folders || [], files: files || [] };
+  const tagsByFile = await tagsForFiles(supabase, user.id, (files || []).map((f) => f.id));
+  return { folders: folders || [], files: (files || []).map((f) => ({ ...f, tags: tagsByFile[f.id] || [] })) };
 }
 
 export async function getFolderBreadcrumb(folderId: string | null) {
@@ -589,11 +591,15 @@ export async function createTag(name: string, color: string) {
     .select("id")
     .eq("user_id", user.id)
     .ilike("name", name);
-  if (existing && existing.length) throw new Error("Tag existe déjà");
-  const { error } = await supabase.from("tags").insert({ user_id: user.id, name, color: finalColor });
+  if (existing && existing.length) throw new Error("Cette étiquette existe déjà");
+  const { data: inserted, error } = await supabase
+    .from("tags")
+    .insert({ user_id: user.id, name, color: finalColor })
+    .select("id")
+    .single();
   if (error) throw new Error(error.message);
   revalidatePath("/cloud");
-  return { name, color: finalColor };
+  return { id: inserted.id as string, name, color: finalColor };
 }
 
 export async function updateTag(id: string, name: string, color: string) {
@@ -616,7 +622,9 @@ export async function deleteTag(id: string) {
   const supabase = await createSupabaseServerClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) throw new Error("Non authentifié");
-  // supprimer liaisons (table file_tags sans user_id)
+  // Vérifier que l'étiquette appartient bien à l'utilisateur avant de toucher aux liaisons (file_tags sans user_id)
+  const { data: owned } = await supabase.from("tags").select("id").match({ id, user_id: user.id }).maybeSingle();
+  if (!owned) throw new Error("Étiquette introuvable");
   await supabase.from("file_tags").delete().eq("tag_id", id);
   const { error } = await supabase.from("tags").delete().match({ id, user_id: user.id });
   if (error) throw new Error(error.message);
@@ -821,4 +829,198 @@ export async function discardUpload(fileId: string) {
   if (error) throw new Error(error.message);
   revalidatePath("/cloud");
   return { id: fileId };
+}
+
+// --- Lot 2 : étiquettes, espace utilisé, partage ---
+
+type ServerClient = Awaited<ReturnType<typeof createSupabaseServerClient>>;
+type TagRef = { id: string; name: string; color: string };
+
+function chunk<T>(items: T[], size = 150): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
+/** Lit toutes les lignes d'une requête, par pages de 1000 (limite par défaut de Supabase). */
+async function fetchAll<T>(page: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>) {
+  const rows: T[] = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await page(from, from + 999);
+    if (error) throw new Error(error.message);
+    rows.push(...(data || []));
+    if (!data || data.length < 1000) return rows;
+  }
+}
+
+/** Étiquettes des fichiers donnés, regroupées par fichier et triées par nom. */
+async function tagsForFiles(supabase: ServerClient, userId: string, fileIds: string[]) {
+  const byFile: Record<string, TagRef[]> = {};
+  for (const ids of chunk(fileIds)) {
+    const { data } = await supabase.from("file_tags").select("file_id, tags(id,name,color,user_id)").in("file_id", ids);
+    (data || []).forEach((link: any) => {
+      const tag = Array.isArray(link.tags) ? link.tags[0] : link.tags;
+      if (!tag || tag.user_id !== userId) return;
+      if (!byFile[link.file_id]) byFile[link.file_id] = [];
+      byFile[link.file_id].push({ id: tag.id, name: tag.name, color: tag.color });
+    });
+  }
+  Object.values(byFile).forEach((tags) => tags.sort((a, b) => a.name.localeCompare(b.name, "fr", { sensitivity: "base" })));
+  return byFile;
+}
+
+/** Étiquettes avec le nombre de fichiers (hors corbeille) qui les portent. */
+export async function listTagsWithCounts() {
+  const supabase = await createSupabaseServerClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return [];
+  const { data: tags, error } = await supabase.from("tags").select("id,name,color").eq("user_id", user.id).order("name");
+  if (error) throw new Error(error.message);
+  if (!tags?.length) return [];
+
+  const links: { file_id: string; tag_id: string }[] = [];
+  for (const ids of chunk(tags.map((t) => t.id))) {
+    links.push(...(await fetchAll<{ file_id: string; tag_id: string }>((from, to) =>
+      supabase.from("file_tags").select("file_id,tag_id").in("tag_id", ids).range(from, to)
+    )));
+  }
+  const trashed = new Set(
+    (await fetchAll<{ id: string }>((from, to) =>
+      supabase.from("files").select("id").eq("user_id", user.id).eq("is_trashed", true).range(from, to)
+    )).map((f) => f.id)
+  );
+  const counts = new Map<string, number>();
+  links.forEach((l) => {
+    if (!trashed.has(l.file_id)) counts.set(l.tag_id, (counts.get(l.tag_id) || 0) + 1);
+  });
+  return tags.map((t) => ({ ...t, count: counts.get(t.id) || 0 }));
+}
+
+/** Tous les fichiers (hors corbeille) qui portent une étiquette, avec leur emplacement. */
+export async function listFilesByTag(tagId: string) {
+  const supabase = await createSupabaseServerClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) throw new Error("Non authentifié");
+  const { data: tag, error: tErr } = await supabase.from("tags").select("id,name,color").match({ id: tagId, user_id: user.id }).maybeSingle();
+  if (tErr) throw new Error(tErr.message);
+  if (!tag) throw new Error("Étiquette introuvable");
+
+  const links = await fetchAll<{ file_id: string }>((from, to) =>
+    supabase.from("file_tags").select("file_id").eq("tag_id", tagId).range(from, to)
+  );
+  const fileIds = Array.from(new Set(links.map((l) => l.file_id)));
+  const files: { id: string; name: string; ext: string; mime: string; size: number; folder_id: string | null; storage_path: string }[] = [];
+  for (const ids of chunk(fileIds)) {
+    const { data, error } = await supabase
+      .from("files")
+      .select("id,name,ext,mime,size,folder_id,storage_path")
+      .eq("user_id", user.id)
+      .eq("is_trashed", false)
+      .in("id", ids);
+    if (error) throw new Error(error.message);
+    files.push(...(data || []));
+  }
+
+  const folderIds = Array.from(new Set(files.map((f) => f.folder_id).filter(Boolean))) as string[];
+  const pathById = new Map<string, string>();
+  for (const ids of chunk(folderIds)) {
+    const { data } = await supabase.from("folders").select("id,path").eq("user_id", user.id).in("id", ids);
+    (data || []).forEach((p) => pathById.set(p.id, p.path));
+  }
+  const tagsByFile = await tagsForFiles(supabase, user.id, files.map((f) => f.id));
+
+  files.sort((a, b) => a.name.localeCompare(b.name, "fr", { numeric: true, sensitivity: "base" }));
+  return {
+    tag,
+    files: files.map((f) => ({
+      ...f,
+      tags: tagsByFile[f.id] || [],
+      folder_path: f.folder_id ? pathById.get(f.folder_id) ?? null : "/",
+    })),
+  };
+}
+
+/** Ajoute une étiquette à plusieurs fichiers d'un coup (ceux qui l'ont déjà sont ignorés). */
+export async function assignTagToFiles(fileIds: string[], tagId: string) {
+  const supabase = await createSupabaseServerClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) throw new Error("Non authentifié");
+  const { data: tag } = await supabase.from("tags").select("id").match({ id: tagId, user_id: user.id }).maybeSingle();
+  if (!tag) throw new Error("Étiquette introuvable");
+  let added = 0;
+  for (const ids of chunk(Array.from(new Set(fileIds)))) {
+    const { data: owned, error } = await supabase.from("files").select("id").eq("user_id", user.id).eq("is_trashed", false).in("id", ids);
+    if (error) throw new Error(error.message);
+    const { data: existing } = await supabase.from("file_tags").select("file_id").eq("tag_id", tagId).in("file_id", ids);
+    const already = new Set((existing || []).map((l) => l.file_id));
+    const rows = (owned || []).filter((f) => !already.has(f.id)).map((f) => ({ file_id: f.id, tag_id: tagId }));
+    if (rows.length) {
+      const { error: insErr } = await supabase.from("file_tags").insert(rows);
+      if (insErr) throw new Error(insErr.message);
+      added += rows.length;
+    }
+  }
+  revalidatePath("/cloud");
+  return { added };
+}
+
+/** Retire une étiquette de plusieurs fichiers. */
+export async function removeTagFromFiles(fileIds: string[], tagId: string) {
+  const supabase = await createSupabaseServerClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) throw new Error("Non authentifié");
+  const { data: tag } = await supabase.from("tags").select("id").match({ id: tagId, user_id: user.id }).maybeSingle();
+  if (!tag) throw new Error("Étiquette introuvable");
+  for (const ids of chunk(Array.from(new Set(fileIds)))) {
+    const { data: owned } = await supabase.from("files").select("id").eq("user_id", user.id).in("id", ids);
+    const ownedIds = (owned || []).map((f) => f.id);
+    if (!ownedIds.length) continue;
+    const { error } = await supabase.from("file_tags").delete().eq("tag_id", tagId).in("file_id", ownedIds);
+    if (error) throw new Error(error.message);
+  }
+  revalidatePath("/cloud");
+  return { tagId };
+}
+
+/** Espace occupé dans le stockage, corbeille comprise, réparti par type. */
+export async function getStorageUsage(): Promise<StorageUsage> {
+  const supabase = await createSupabaseServerClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  const usage: StorageUsage = { total: 0, trash: 0, files: 0, byKind: { image: 0, video: 0, doc: 0, other: 0 } };
+  if (!user) return usage;
+  const rows = await fetchAll<{ size: number | null; mime: string | null; ext: string | null; is_trashed: boolean }>((from, to) =>
+    supabase.from("files").select("size,mime,ext,is_trashed").eq("user_id", user.id).range(from, to)
+  );
+  for (const r of rows) {
+    const size = Number(r.size) || 0;
+    usage.total += size;
+    if (r.is_trashed) {
+      usage.trash += size;
+    } else {
+      usage.files += 1;
+      usage.byKind[storageKindOf(r.mime, r.ext)] += size;
+    }
+  }
+  return usage;
+}
+
+const SHARE_DURATIONS = [3600, 86400, 604800];
+
+/** Lien temporaire pour ouvrir un fichier sans compte. Il reste valable jusqu'à son expiration. */
+export async function createShareLink(fileId: string, seconds: number) {
+  if (!SHARE_DURATIONS.includes(seconds)) throw new Error("Durée non prise en charge");
+  const supabase = await createSupabaseServerClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) throw new Error("Non authentifié");
+  const { data: file, error } = await supabase
+    .from("files")
+    .select("id,storage_path")
+    .match({ id: fileId, user_id: user.id })
+    .eq("is_trashed", false)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!file) throw new Error("Fichier introuvable");
+  const { data, error: signErr } = await supabase.storage.from(STORAGE_BUCKET).createSignedUrl(file.storage_path, seconds);
+  if (signErr || !data?.signedUrl) throw new Error(signErr?.message || "Impossible de créer le lien");
+  return { url: data.signedUrl, expiresAt: new Date(Date.now() + seconds * 1000).toISOString() };
 }

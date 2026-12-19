@@ -1,4 +1,5 @@
 import { File, FileText, Film, Image as ImageIcon, Music, type LucideIcon } from "lucide-react";
+import type { TagRef } from "@/lib/cloud/tags";
 
 export type CloudFile = {
   id: string;
@@ -9,6 +10,7 @@ export type CloudFile = {
   storage_path?: string;
   folder_id?: string | null;
   folder_path?: string | null;
+  tags?: TagRef[];
 };
 
 export type CloudFolder = {
@@ -47,6 +49,21 @@ export const matchesType = (file: Pick<CloudFile, "mime" | "ext">, filter: TypeF
 
 export const isImage = (file: Pick<CloudFile, "mime">) => (file.mime || "").startsWith("image/");
 export const isPdf = (file: Pick<CloudFile, "mime" | "ext">) => file.mime === "application/pdf" || file.ext === "pdf";
+export const isVideo = (file: Pick<CloudFile, "mime">) => (file.mime || "").startsWith("video/");
+export const isAudio = (file: Pick<CloudFile, "mime">) => (file.mime || "").startsWith("audio/");
+const TEXT_EXTS = ["txt", "md", "csv", "json", "log", "xml", "yml", "yaml", "ini", "tsv"];
+export const isText = (file: Pick<CloudFile, "mime" | "ext">) =>
+  (file.mime || "").startsWith("text/") || file.mime === "application/json" || TEXT_EXTS.includes((file.ext || "").toLowerCase());
+
+/** Type d'aperçu possible dans le navigateur, ou null. */
+export function previewKind(file: Pick<CloudFile, "mime" | "ext">): "image" | "pdf" | "video" | "audio" | "text" | null {
+  if (isImage(file)) return "image";
+  if (isPdf(file)) return "pdf";
+  if (isVideo(file)) return "video";
+  if (isAudio(file)) return "audio";
+  if (isText(file)) return "text";
+  return null;
+}
 
 /** Icône et teinte de vignette selon le type de fichier. */
 export function fileKind(file: Pick<CloudFile, "mime" | "ext">): { label: string; icon: LucideIcon; tint: string; ink: string } {
@@ -55,7 +72,7 @@ export function fileKind(file: Pick<CloudFile, "mime" | "ext">): { label: string
   if (mime.startsWith("video/")) return { label: "Vidéo", icon: Film, tint: "#3a2236", ink: "#f39bc0" };
   if (mime.startsWith("audio/")) return { label: "Audio", icon: Music, tint: "#2f2a1a", ink: "#f0c060" };
   if (isPdf(file)) return { label: "PDF", icon: FileText, tint: "#3a1f24", ink: "#ff9a9a" };
-  if (mime.startsWith("text/") || ["md", "txt", "csv", "json"].includes(file.ext)) {
+  if (isText(file)) {
     return { label: "Texte", icon: FileText, tint: "#17302e", ink: "#5fd6bf" };
   }
   return { label: (file.ext || "Fichier").toUpperCase(), icon: File, tint: "#232948", ink: "#a3abcc" };

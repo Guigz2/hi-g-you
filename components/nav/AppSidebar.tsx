@@ -4,7 +4,18 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import type { LucideIcon } from "lucide-react";
 
-export type SidebarItem = { href: string; label: string; icon: LucideIcon; exact?: boolean };
+export type SidebarItem = {
+  href: string;
+  label: string;
+  /** Icône, ou à défaut une pastille de couleur (`dot`). */
+  icon?: LucideIcon;
+  dot?: string;
+  /** Nombre affiché à droite (ex. fichiers d'une étiquette). */
+  count?: number;
+  exact?: boolean;
+  /** Force l'état actif quand le chemin seul ne suffit pas (paramètres d'URL). */
+  active?: boolean;
+};
 export type SidebarSection = { title?: string; items: SidebarItem[] };
 
 /**
@@ -44,7 +55,7 @@ export default function AppSidebar({
           <span className="font-budget-pixel text-lg leading-tight text-budget-strong">{brand}</span>
         </Link>
 
-        <nav aria-label={navLabel} className="-mx-4 overflow-x-auto px-4 lg:mx-0 lg:overflow-visible lg:px-0">
+        <nav aria-label={navLabel} className="relative -mx-4 overflow-x-auto px-4 lg:mx-0 lg:overflow-visible lg:px-0">
           <div className="flex gap-1 lg:flex-col">
             {sections.map((section, i) => (
               <div key={section.title ?? i} className={`contents lg:flex lg:flex-col lg:gap-1 ${i > 0 ? "lg:mt-5" : ""}`}>
@@ -53,8 +64,8 @@ export default function AppSidebar({
                     {section.title}
                   </span>
                 )}
-                {section.items.map(({ href, label, icon: Icon, exact }) => {
-                  const active = pathname === href || (!exact && pathname.startsWith(`${href}/`));
+                {section.items.map(({ href, label, icon: Icon, dot, count, exact, active: forced }) => {
+                  const active = forced ?? (pathname === href || (!exact && pathname.startsWith(`${href}/`)));
                   return (
                     <Link
                       key={href}
@@ -64,8 +75,18 @@ export default function AppSidebar({
                         active ? "bg-budget-accent/15 font-semibold text-white" : "text-budget-soft hover:bg-budget-hover"
                       }`}
                     >
-                      <Icon size={20} aria-hidden className={active ? "text-budget-accent" : "text-budget-faint"} />
-                      {label}
+                      {Icon ? (
+                        <Icon size={20} aria-hidden className={active ? "text-budget-accent" : "text-budget-faint"} />
+                      ) : (
+                        <span aria-hidden className="mx-[5px] h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: dot }} />
+                      )}
+                      <span className="lg:min-w-0 lg:truncate">{label}</span>
+                      {count !== undefined && (
+                        <span className="ml-auto pl-1 text-xs tabular-nums text-budget-faint">
+                          {count}
+                          <span className="sr-only"> fichier{count > 1 ? "s" : ""}</span>
+                        </span>
+                      )}
                     </Link>
                   );
                 })}
